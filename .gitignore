@@ -221,3 +221,26 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# SoundGuard local runtime data and credentials
+.env.*
+!.env.example
+/secrets/
+/recordings/
+/models/
+/data/local/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+*.tflite
+*.keras
+*.h5
+*.pb
