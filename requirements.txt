@@ -1,0 +1,12 @@
+sounddevice==0.5.3
+numpy==1.26.4
+librosa==0.11.0
+tensorflow==2.20.0
+tensorflow-hub==0.16.1
+# Keep TensorFlow Hub's legacy Keras dependency aligned with TensorFlow.
+tf-keras==2.20.1
+# TensorFlow Hub imports pkg_resources at runtime.
+setuptools<81
+streamlit==1.51.0
+plotly==6.5.0
+pandas==2.3.3
