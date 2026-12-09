@@ -88,10 +88,13 @@ STYLES = """
 
 def render() -> None:
     controller: MonitoringController = st.session_state["soundguard_controller"]
+    snapshot = controller.get_snapshot()
+    mock = snapshot.pending_events is None
+    badge = "Mock 模擬模式 · 未使用麥克風" if mock else "真實監測模式 · 本機麥克風"
     st.html(STYLES)
-    st.html("""
+    st.html(f"""
         <section class="sg-intro" aria-label="SoundGuard 環境聲音監測">
-            <span class="sg-mode">Mock 模擬模式 · 未使用麥克風</span>
+            <span class="sg-mode">{badge}</span>
             <h1>SoundGuard</h1>
             <p>環境聲音監測 · 以視覺警示掌握周遭狀況</p>
         </section>
@@ -99,14 +102,13 @@ def render() -> None:
     # 先註冊選單，再執行上方監測區，刷新時選擇仍在本次畫面。
     monitor_area = st.container()
     view = st.radio("功能區", VIEWS, horizontal=True, key=VIEW_KEY)
-    snapshot = controller.get_snapshot()
     st.session_state[SNAPSHOT_KEY] = snapshot
     with monitor_area:
         _monitor(controller)
     if view == "歷史紀錄":
-        _show_history(snapshot.recent_events, controller)
+        _show_history(snapshot, controller)
     elif view == "事件統計":
-        _show_statistics(snapshot.recent_events)
+        _show_statistics(snapshot)
     else:
         _live_view()
 
@@ -121,13 +123,14 @@ def _monitor(controller: MonitoringController) -> None:
     if (
         st.session_state.get(VIEW_KEY) in VIEWS[1:]
         and previous is not None
-        and previous.recent_events != snapshot.recent_events
+        and (previous.recent_events != snapshot.recent_events or previous.pending_events != snapshot.pending_events)
     ):
         st.rerun()
     with st.container(border=True, key="sg-controls"):
         status, mode, actions = st.columns([1, 1.5, 1.4], vertical_alignment="center")
         with status:
-            st.metric("模擬監測狀態", STATUS_NAMES[snapshot.status])
+            label = "模擬監測狀態" if snapshot.pending_events is None else "監測狀態"
+            st.metric(label, STATUS_NAMES[snapshot.status])
         with mode:
             st.radio(
                 "監測情境", list(MODE_NAMES), format_func=MODE_NAMES.__getitem__,
@@ -138,7 +141,7 @@ def _monitor(controller: MonitoringController) -> None:
             start, stop = st.columns(2)
             start.button(
                 "開始監測", type="primary", width="stretch", on_click=controller.start,
-                disabled=snapshot.status not in ("stopped", "error"),
+                disabled=not snapshot.can_start or snapshot.status not in ("stopped", "error"),
             )
             stop.button(
                 "停止監測", width="stretch", on_click=controller.stop,
@@ -148,6 +151,8 @@ def _monitor(controller: MonitoringController) -> None:
         st.error(f"監測異常：{snapshot.error}")
     if snapshot.dropped_blocks:
         st.warning(f"已有 {snapshot.dropped_blocks} 個音訊區塊因佇列已滿而捨棄。")
+    if snapshot.dropped_windows:
+        st.warning(f"已有 {snapshot.dropped_windows} 個推論視窗因佇列已滿而捨棄。")
     if snapshot.suppressed_events:
         st.warning(
             f"曾有 {snapshot.suppressed_events} 筆模擬事件因歷史已滿且全數待確認而未新增。"
@@ -162,47 +167,69 @@ def _live_view() -> None:
     snapshot: MonitoringSnapshot = st.session_state[SNAPSHOT_KEY]
     _show_classification(snapshot)
     with st.expander("進階音訊分析"):
-        st.caption("波形看聲音隨時間的強弱，頻譜看聲音主要集中在哪些頻率。兩張圖使用同一段合成聲音。")
+        st.caption("波形看聲音隨時間的強弱，頻譜看聲音主要集中在哪些頻率。兩張圖使用同一段音訊。")
         _show_signals(snapshot)
 
 
 def _show_alerts(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:
     st.subheader("待確認警示")
-    # 警示按危險等級排，歷史清單仍維持原本的時間順序。
+    unsaved = snapshot.unsaved_events or []
+    unsaved_ids = {event["event_id"] for event in unsaved}
+    # 先按危險等級排列所有警示，儲存狀態只影響標示與確認。
     active = sorted(
-        (event for event in snapshot.recent_events if event["status"] == "active"),
+        [*unsaved, *(event for event in _pending_events(snapshot)
+                     if event["event_id"] not in unsaved_ids)],
         key=lambda event: (LEVEL_ORDER[event["level"]], -event["detected_at"].timestamp()),
     )
     if not active:
         if snapshot.status == "running":
-            st.info("模擬監測中，目前沒有待確認警示。")
+            text = "模擬監測中" if snapshot.pending_events is None else "監測中"
+            st.info(f"{text}，目前沒有待確認警示。")
         elif snapshot.status == "stopped":
-            st.info("監測已停止。開始監測後才會產生模擬警示。")
+            text = "模擬警示" if snapshot.pending_events is None else "新警示"
+            st.info(f"監測已停止。開始監測後才會產生{text}。")
         else:
             st.info("目前沒有待確認警示。")
+        return
 
-    if active:
-        event = active[0]
-        level = event["level"]
-        label = LABEL_NAMES[event["label_id"]]
-        heading = f"**{LEVEL_NAMES[level]}｜{label}**"
-        detail = f"偵測時間 {_local_time(event['detected_at'])} · {MODE_NAMES[event['mode']]}情境"
-        with st.container(border=True):
-            message = f"{heading}\n\n{detail}"
-            if level == "high":
-                _show_high_alert(event, label, detail, snapshot.status == "running")
-            elif level == "medium":
-                st.warning(message, icon="⚠️")
-            else:
-                st.info(message, icon="ℹ️")
+    event = active[0]
+    level = event["level"]
+    label = LABEL_NAMES[event["label_id"]]
+    with st.container(border=True):
+        _show_event_card(event, snapshot.status == "running")
+        if event["event_id"] in unsaved_ids:
+            st.warning("這筆即時警示尚未儲存。儲存成功前不會加入歷史，也不能確認。")
+        else:
             st.button(
                 "確認已看見警示", key=f"ack-{event['event_id']}",
                 help=f"{LEVEL_NAMES[level]}｜{label}",
                 on_click=controller.acknowledge, args=(event["event_id"],),
             )
     if len(active) > 1:
-        with st.expander(f"其他待確認警示（{len(active) - 1} 筆）"):
-            _acknowledge_from_list(active[1:], controller, "sg-other-event")
+        others = active[1:]
+        unsaved_count = sum(item["event_id"] in unsaved_ids for item in others)
+        extra = f"，{unsaved_count} 筆尚未儲存" if unsaved_count else ""
+        with st.expander(f"其他待確認警示（{len(others)} 筆{extra}）"):
+            _acknowledge_from_list(others, controller, "sg-other-event", unsaved_ids)
+
+
+def _pending_events(snapshot: MonitoringSnapshot) -> list[AlertEvent]:
+    if snapshot.pending_events is not None:
+        return snapshot.pending_events
+    return [event for event in snapshot.recent_events if event["status"] == "active"]
+
+
+def _show_event_card(event: AlertEvent, running: bool) -> None:
+    level = event["level"]
+    label = LABEL_NAMES[event["label_id"]]
+    detail = f"偵測時間 {_local_time(event['detected_at'])} · {MODE_NAMES[event['mode']]}情境"
+    message = f"**{LEVEL_NAMES[level]}｜{label}**\n\n{detail}"
+    if level == "high":
+        _show_high_alert(event, label, detail, running)
+    elif level == "medium":
+        st.warning(message, icon="⚠️")
+    else:
+        st.info(message, icon="ℹ️")
 
 
 def _show_high_alert(event: AlertEvent, label: str, detail: str, running: bool) -> None:
@@ -234,17 +261,17 @@ def _show_signals(snapshot: MonitoringSnapshot) -> None:
         st.markdown("#### 音訊波形")
         audio = snapshot.latest_audio
         if audio is None:
-            st.caption("開始監測後顯示合成波形。")
+            st.caption("開始監測後顯示音訊波形。")
         else:
             samples = audio["samples"]
             indices = np.arange(0, samples.size, 4)
             _plot(indices / audio["sample_rate_hz"], samples[indices], "時間（秒）", "相對振幅", "waveform")
-            st.caption(f"合成視窗 {samples.size / audio['sample_rate_hz']:.3f} 秒 · 峰值 {np.abs(samples).max():.2f}")
+            st.caption(f"音訊視窗 {samples.size / audio['sample_rate_hz']:.3f} 秒 · 峰值 {np.abs(samples).max():.2f}")
 
     with spectrum:
         st.markdown("#### 音訊頻譜")
         if snapshot.spectrum is None:
-            st.caption("開始監測後顯示合成頻譜。")
+            st.caption("開始監測後顯示音訊頻譜。")
         else:
             frequencies, amplitudes = snapshot.spectrum
             _plot(frequencies, amplitudes, "頻率（Hz）", "線性振幅", "spectrum")
@@ -260,15 +287,19 @@ def _plot(x: np.ndarray, y: np.ndarray, x_label: str, y_label: str, key: str) ->
     st.plotly_chart(figure, key=key, width="stretch", config={"displayModeBar": False})
 
 
-def _show_statistics(events: list[AlertEvent]) -> None:
-    st.subheader("模擬事件統計")
+def _show_statistics(snapshot: MonitoringSnapshot) -> None:
+    mock = snapshot.pending_events is None
+    events = snapshot.recent_events
+    st.subheader("模擬事件統計" if mock else "已儲存事件統計")
+    if not mock:
+        st.caption("分類與危險等級以最近 100 筆已儲存事件計算，待確認數包含所有已儲存的待確認事件。")
     with st.container(key="sg-metrics"):
         total, pending, high = st.columns(3)
         total.metric("保留事件", len(events), border=True)
-        pending.metric("待確認", sum(event["status"] == "active" for event in events), border=True)
+        pending.metric("待確認", len(_pending_events(snapshot)), border=True)
         high.metric("高危險", sum(event["level"] == "high" for event in events), border=True)
     if not events:
-        st.caption("尚無模擬事件。")
+        st.caption("尚無模擬事件。" if mock else "尚無已儲存事件。")
         return
 
     counts = [sum(event["label_id"] == label for event in events) for label in LABEL_NAMES]
@@ -281,38 +312,54 @@ def _show_statistics(events: list[AlertEvent]) -> None:
     st.caption(" · ".join(f"{label} {count} 筆" for label, count in zip(LABEL_NAMES.values(), counts)))
 
 
-def _show_history(events: list[AlertEvent], controller: MonitoringController) -> None:
+def _show_history(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:
+    events = snapshot.recent_events
+    mock = snapshot.pending_events is None
     st.subheader("歷史紀錄")
-    st.caption(f"台灣時間 · 本次工作階段共 {len(events)} 筆，最多保留 100 筆。額滿時優先移除最舊的已確認事件。")
-    if not events:
-        st.caption("尚無模擬事件。")
-        return
+    if mock:
+        st.caption(f"台灣時間 · 本次工作階段共 {len(events)} 筆，最多保留 100 筆。額滿時優先移除最舊的已確認事件。")
+    else:
+        st.caption("台灣時間 · 顯示最近 100 筆已儲存事件，可確認更早的警示。")
+        refresh = getattr(controller, "refresh_history", None)
+        if refresh is not None:
+            st.button("重新整理歷史紀錄", on_click=refresh)
 
-    st.dataframe(
-        [{
-            "偵測時間": _local_time(event["detected_at"]),
-            "聲音": LABEL_NAMES[event["label_id"]],
-            "等級": LEVEL_NAMES[event["level"]],
-            "情境": MODE_NAMES[event["mode"]],
-            "狀態": "已確認" if event["status"] == "acknowledged" else "待確認",
-            "確認時間": _local_time(event["acknowledged_at"]) if event["acknowledged_at"] else "—",
-        } for event in events],
-        hide_index=True, width="stretch",
-    )
-    pending = [event for event in events if event["status"] == "active"]
+    if events:
+        st.dataframe(
+            [{
+                "偵測時間": _local_time(event["detected_at"]),
+                "聲音": LABEL_NAMES[event["label_id"]],
+                "等級": LEVEL_NAMES[event["level"]],
+                "情境": MODE_NAMES[event["mode"]],
+                "狀態": "已確認" if event["status"] == "acknowledged" else "待確認",
+                "確認時間": _local_time(event["acknowledged_at"]) if event["acknowledged_at"] else "—",
+            } for event in events],
+            hide_index=True, width="stretch",
+        )
+    else:
+        st.caption("尚無模擬事件。" if mock else "尚無已儲存事件。")
+    pending = _pending_events(snapshot)
     if pending:
         _acknowledge_from_list(pending, controller, "sg-history-event")
 
 
-def _acknowledge_from_list(events: list[AlertEvent], controller: MonitoringController, key: str) -> None:
-    # 選單只包含待確認項目，兩處確認都使用同一個事件 ID。
+def _acknowledge_from_list(
+    events: list[AlertEvent],
+    controller: MonitoringController,
+    key: str,
+    unsaved_ids: set[str] | None = None,
+) -> None:
+    # 未儲存警示可查看，但不能送出確認。
     options = {event["event_id"]: event for event in events}
-    st.selectbox(
+    unsaved = unsaved_ids or set()
+    selected = st.selectbox(
         "選擇待確認事件", list(options), key=key,
-        format_func=lambda event_id: _event_option(options[event_id]),
+        format_func=lambda event_id: _event_option(options[event_id])
+        + (" · 尚未儲存" if event_id in unsaved else ""),
     )
     st.button(
         "確認已看見所選警示", key=f"{key}-ack",
+        disabled=selected is None or selected in unsaved,
         on_click=lambda: controller.acknowledge(st.session_state[key]),
     )
 

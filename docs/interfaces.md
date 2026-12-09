@@ -49,7 +49,7 @@ E 負責 `events` 表。鍵值和欄名與 `AlertEvent` 對應。
 | B | `load_model() -> None` 載入一次。 `classify(chunk: AudioChunk) -> ClassificationResult` 處理單一視窗。 |
 | C | `evaluate(result: ClassificationResult, mode: Mode, detected_at: datetime) -> list[AlertEvent]` 回傳零或多筆新事件。 `acknowledge(event_id: str, at: datetime) -> AlertEvent | None` 確認事件，未知 ID 回傳 `None`。 |
 | D | `render() -> None` 由 `app.py` 呼叫。畫面送出操作並讀取下文的監測快照，可先以提供同一組介面的 Mock 開發。 |
-| E | `save_event(event: AlertEvent) -> None` 持久化。 `list_events(limit: int = 100) -> list[AlertEvent]` 依偵測時間由新到舊回傳。 `summarize(events: list[AlertEvent]) -> pandas.DataFrame` 回傳供 Plotly 使用的 `label_id` 和 `count` 欄。 |
+| E | `save_event(event: AlertEvent) -> None` 成功返回前提交交易。D 透過 `get_event(event_id: str) -> AlertEvent \| None` 取得最終紀錄。 `list_events(limit: int = 100) -> list[AlertEvent]` 依偵測時間由新到舊回傳。 `list_unacknowledged() -> list[AlertEvent]` 查詢所有待確認事件。 `acknowledge(event_id: str, at: datetime) -> AlertEvent \| None` 回傳已提交的確認結果，未知 ID 回傳 `None`。 `summarize(events: list[AlertEvent]) -> pandas.DataFrame` 回傳供 Plotly 使用的 `label_id` 和 `count` 欄。 |
 
 A、B、C、E 透過契約交換資料，依序為 A → B → C → E。應用入口負責接線，各功能模組只匯入必要的共用型別，避免彼此循環匯入。
 
@@ -57,7 +57,9 @@ D 從快照的 `latest_audio` 取得最近的 `AudioChunk`，以樣本索引除�
 
 ## Streamlit 與背景工作
 
-本機 MVP 採單一監測流程。SoundDevice callback 只交付原始音訊區塊，具體的重取樣、切段及推論移到背景工作。使用有界緩衝與非阻塞交付，輸入塞滿時保留較新的資料並累計遺失量。若原始音訊區塊遺失，切段端清除不連續的重疊緩衝。工作執行緒序列化分類、警示決策和確認命令，SQLite 連線由其所屬執行緒開啟和關閉。持久化成功後再發布事件快照。
+本機 MVP 採單一監測流程。SoundDevice callback 只交付原始音訊區塊，具體的重取樣、切段及推論移到背景工作。使用有界緩衝與非阻塞交付，輸入塞滿時保留較新的資料並累計遺失量。若原始音訊區塊遺失，切段端清除不連續的重疊緩衝。工作執行緒序列化分類、警示決策和確認命令，SQLite 連線由其所屬執行緒開啟和關閉。
+
+即時警示可先以「尚未儲存」顯示，與已儲存的待確認事件一起按危險等級排序。尚未確認儲存結果的警示無法確認，也不列入歷史。寫入或補寫成功後，D 按 `event_id` 讀取儲存端的最終紀錄，再更新歷史及待確認快照。確認操作同樣以已提交的結果更新畫面，並保留第一次確認時間。真實模式的「重新整理歷史紀錄」會在背景更新已儲存事件和待確認事件。
 
 D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新警示與 Plotly 波形。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制應可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面用狀態回報進度。模型載入失敗、裝置錯誤與資料遺失應在畫面可見。歷史查詢也可由背景定期更新快照，避免畫面等待資料庫。本設計可利用 fragment 的獨立更新能力，實際延遲和裝置釋放在 Demo 電腦驗證。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
 
@@ -65,13 +67,18 @@ D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新警示�
 
 以下是供整合與 Mock 使用的介面草案。畫面呼叫 `start() -> None`、`stop() -> None`、`set_mode(mode: Mode) -> None` 或 `acknowledge(event_id: str) -> None` 表達操作，背景端處理後以 `get_snapshot() -> MonitoringSnapshot` 回報。畫面呼叫立即返回。已經啟動或正在啟動時再次啟動，以及已停機或正在停止時再次停止，皆不重複建立或關閉資源。停止期間先完成清理，再接受新的啟動。
 
+停止時捨棄尚未進入警示判斷的音訊。已進入警示判斷的事件可完成儲存，之後停止處理新音訊。情境切換從下一個出列的視窗生效，事件保留該次判斷採用的情境。若音訊裝置清理逾時或釋放結果無法確認，監測工作結束並回報異常，程序仍保留麥克風所有權。使用者須停止並重新啟動 SoundGuard 的 Python 程序才能再次收音。
+
 | 快照欄位 | 格式 |
 | --- | --- |
 | `status` | `stopped`、`starting`、`running`、`stopping` 或 `error`。 |
 | `mode` | 目前已套用的 `Mode`。 |
 | `latest_audio`、`spectrum` | 分別為最近的 `AudioChunk` 與上述頻譜陣列組。缺少資料時，各自填 `None`。 |
 | `recent_events` | `list[AlertEvent]`，依偵測時間由新到舊排序，無事件時為空清單。 |
+| `pending_events` | 真實模式的所有已儲存待確認事件，不受歷史顯示筆數限制。Mock 使用 `None`，由畫面從模擬歷史取得待確認事件。 |
+| `unsaved_events` | 仍待確認儲存結果的即時警示。 |
 | `dropped_blocks` | `int`，本次監測中因佇列滿而捨棄的原始音訊區塊數。 |
+| `dropped_windows` | `int`，D 的推論佇列滿時捨棄的完整音訊視窗數，與原始區塊數分開記錄。 |
 | `error` | 供畫面顯示的簡短錯誤訊息 `str`，無錯誤時為 `None`。開發診斷資訊另寫本機日誌。 |
 
 快照各欄對應同一時點，已發佈的資料由 UI 唯讀使用。發生模型、音訊裝置或資料庫的致命錯誤時，停止背景工作並釋放資源，保留錯誤狀態供 UI 顯示，直到使用者重新啟動。佇列容量以原始音訊區塊數設定。A 與整合者在確認 callback 區塊長度後決定上限，並於 12/13 整合時實測延遲及溢位。

@@ -1,10 +1,13 @@
 """從 Streamlit 入口驗證實際操作。"""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
-from soundguard.controller import MockController, STEP_SECONDS
+from soundguard.controller import MockController, MonitoringSnapshot, STEP_SECONDS
+from tests.fixtures import mock_alert_event
 
 
 def test_mock_monitoring_uses_session_state_and_prioritizes_high_alert() -> None:
@@ -88,3 +91,75 @@ def test_restart_preserves_confirmed_event_in_same_session() -> None:
     history = app.dataframe[0].value
     assert history.iloc[1]["狀態"] == "已確認"
     assert history.iloc[1]["確認時間"] == "12/10 08:00:01"
+
+
+def test_real_mode_without_official_modules_is_explicitly_unavailable(monkeypatch) -> None:
+    monkeypatch.setenv("SOUNDGUARD_MODE", "real")
+    app = AppTest.from_file("app.py").run()
+    assert not app.exception
+    assert any("真實監測模式" in item.proto.body for item in app.get("html"))
+    assert app.button[0].disabled
+    assert "需要正式分類器與事件儲存模組" in app.error[0].value
+
+
+def test_unsaved_real_alert_is_visible_but_not_in_history() -> None:
+    snapshot = MonitoringSnapshot(
+        "error", "general", None, None, None, [],
+        error="警示寫入失敗", pending_events=[], unsaved_events=[mock_alert_event()],
+    )
+    fake = SimpleNamespace(
+        get_snapshot=lambda: snapshot, start=lambda: None, stop=lambda: None,
+        set_mode=lambda mode: None,
+    )
+    app = AppTest.from_file("app.py")
+    app.session_state["soundguard_controller"] = fake
+    app.run()
+    app.radio(key="sg-view").set_value("歷史紀錄").run()
+
+    assert not app.exception
+    assert any("高危險" in item.proto.body and "汽車喇叭" in item.proto.body for item in app.get("html"))
+    assert "尚未儲存" in app.warning[0].value
+    assert "警示寫入失敗" in app.error[0].value
+    assert not app.dataframe
+    assert not any(button.label.startswith("確認") for button in app.button)
+
+
+@pytest.mark.parametrize("high_is_saved", [True, False])
+def test_mixed_storage_alerts_prioritize_high_and_disable_unsaved_confirmation(high_is_saved) -> None:
+    high = mock_alert_event()
+    low = dict(high, event_id="low", level="low", label_id="glass_break")
+    saved, unsaved = (high, low) if high_is_saved else (low, high)
+    confirmed = []
+    refreshed = []
+    snapshot = MonitoringSnapshot(
+        "error", "general", None, None, None, [saved],
+        pending_events=[saved], unsaved_events=[unsaved],
+    )
+    fake = SimpleNamespace(
+        get_snapshot=lambda: snapshot, start=lambda: None, stop=lambda: None,
+        set_mode=lambda mode: None, acknowledge=confirmed.append,
+        refresh_history=lambda: refreshed.append(True),
+    )
+    app = AppTest.from_file("app.py")
+    app.session_state["soundguard_controller"] = fake
+    app.run()
+
+    assert not app.exception
+    assert any("sg-high-alert" in item.proto.body and "汽車喇叭" in item.proto.body for item in app.get("html"))
+    assert not any("玻璃破裂" in message.value for message in app.info)
+    other_event = app.selectbox(key="sg-other-event")
+    assert ("尚未儲存" in other_event.options[0]) == high_is_saved
+    assert app.button(key="sg-other-event-ack").disabled == high_is_saved
+    if high_is_saved:
+        app.button(key=f"ack-{high['event_id']}").click().run()
+        assert confirmed == [high["event_id"]]
+    else:
+        assert not any(button.key == f"ack-{high['event_id']}" for button in app.button)
+        assert "尚未儲存" in app.warning[0].value
+        app.button(key="sg-other-event-ack").click().run()
+        assert confirmed == [low["event_id"]]
+
+    app.radio(key="sg-view").set_value("歷史紀錄").run()
+    next(button for button in app.button if button.label == "重新整理歷史紀錄").click().run()
+    assert refreshed == [True]
+    assert app.radio(key="sg-view").value == "歷史紀錄"

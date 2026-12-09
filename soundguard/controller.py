@@ -44,6 +44,10 @@ class MonitoringSnapshot:
     dropped_blocks: int = 0
     error: str | None = None
     suppressed_events: int = 0
+    dropped_windows: int = 0
+    pending_events: list[AlertEvent] | None = None
+    unsaved_events: list[AlertEvent] | None = None
+    can_start: bool = True
 
 
 class MonitoringController(Protocol):
