@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import logging
 import math
 import threading
+import time
 from typing import Any, Literal
 import uuid
 
@@ -16,6 +17,7 @@ import librosa
 import numpy as np
 from numpy.typing import NDArray
 import sounddevice as sd
+import soxr
 
 from soundguard.contracts import (
     HOP_SAMPLES,
@@ -31,8 +33,18 @@ DEFAULT_BLOCK_DURATION_S = 0.1
 DEFAULT_BLOCKSIZE = int(round(SAMPLE_RATE_HZ * DEFAULT_BLOCK_DURATION_S))
 DEFAULT_QUEUE_MAXSIZE = 32
 DEFAULT_RESAMPLE_TYPE = "soxr_hq"
+DEFAULT_STOP_TIMEOUT_S = 5.0
 SpectrumWindow = Literal["hann", "hamming", "rect"]
+CaptureState = Literal["stopped", "starting", "running", "stopping"]
 DEFAULT_SPECTRUM_WINDOW: SpectrumWindow = "hann"
+
+_SOXR_QUALITY_MAP: dict[str, str] = {
+    "soxr_qq": "QQ",
+    "soxr_lq": "LQ",
+    "soxr_mq": "MQ",
+    "soxr_hq": "HQ",
+    "soxr_vhq": "VHQ",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +209,139 @@ def resample_to_target(
 
     np.clip(out, -1.0, 1.0, out=out)
     return out
+
+
+def _resolve_soxr_quality(res_type: str) -> str:
+    quality = _SOXR_QUALITY_MAP.get(res_type)
+    if quality is None:
+        supported = ", ".join(sorted(_SOXR_QUALITY_MAP))
+        raise ValueError(
+            f"Unsupported streaming res_type {res_type!r}; choose from: {supported}."
+        )
+    return quality
+
+
+class StreamingResampler:
+    """Stateful streaming resampler preserving filter continuity across blocks.
+
+    Uses ``soxr.ResampleStream`` so consecutive blocks produce sample-accurate
+    output without block-boundary seam distortion or cumulative sample drift.
+    Also tracks the continuous output timeline so ``captured_at`` stays aligned
+    with the first input sample even when early small blocks produce zero output
+    samples due to linear-phase filter delay.
+    """
+
+    def __init__(
+        self,
+        orig_sr: int,
+        target_sr: int = SAMPLE_RATE_HZ,
+        *,
+        res_type: str = DEFAULT_RESAMPLE_TYPE,
+    ) -> None:
+        if orig_sr <= 0 or target_sr <= 0:
+            raise ValueError("Sample rates must be positive integers.")
+        self._orig_sr = orig_sr
+        self._target_sr = target_sr
+        self._res_type = res_type
+        self._quality = _resolve_soxr_quality(res_type)
+        self._stream: soxr.ResampleStream | None = None
+        self._stream_origin_at: datetime | None = None
+        self._emitted_samples = 0
+        self._init_stream()
+
+    def _init_stream(self) -> None:
+        if self._orig_sr == self._target_sr:
+            self._stream = None
+        else:
+            self._stream = soxr.ResampleStream(
+                self._orig_sr,
+                self._target_sr,
+                1,
+                dtype="float32",
+                quality=self._quality,
+            )
+
+    @property
+    def orig_sr(self) -> int:
+        return self._orig_sr
+
+    @property
+    def target_sr(self) -> int:
+        return self._target_sr
+
+    @property
+    def emitted_samples(self) -> int:
+        return self._emitted_samples
+
+    def reset(self) -> None:
+        """Discard filter state and timeline anchor after a discontinuity."""
+        self._init_stream()
+        self._stream_origin_at = None
+        self._emitted_samples = 0
+
+    def process(self, samples: NDArray[np.float32]) -> NDArray[np.float32]:
+        """Resample the next contiguous mono block, preserving filter state."""
+        if samples.ndim != 1:
+            raise ValueError("StreamingResampler expects a 1D mono array.")
+        if samples.size == 0:
+            return np.empty(0, dtype=np.float32)
+
+        clean = samples.astype(np.float32, copy=False)
+        if not np.all(np.isfinite(clean)):
+            raise ValueError("Input samples contain NaN or infinite values.")
+
+        if self._stream is None:
+            out = clean.copy()
+        else:
+            resampled = self._stream.resample_chunk(clean, last=False)
+            out = np.asarray(resampled, dtype=np.float32).reshape(-1)
+            if not np.all(np.isfinite(out)):
+                raise ValueError("Resampled audio contains non-finite values.")
+
+        if out.size > 0:
+            np.clip(out, -1.0, 1.0, out=out)
+            self._emitted_samples += int(out.size)
+        return out
+
+    def process_with_timestamp(
+        self,
+        samples: NDArray[np.float32],
+        captured_at: datetime,
+    ) -> tuple[NDArray[np.float32], datetime | None]:
+        """Resample a contiguous block and return its output-aligned UTC timestamp."""
+        if captured_at.tzinfo is None:
+            raise ValueError("captured_at must be timezone-aware.")
+        if samples.ndim != 1:
+            raise ValueError("StreamingResampler expects a 1D mono array.")
+        if samples.size == 0:
+            return np.empty(0, dtype=np.float32), None
+
+        if self._stream_origin_at is None:
+            self._stream_origin_at = captured_at.astimezone(UTC)
+
+        output_start_at = self._stream_origin_at + timedelta(
+            seconds=self._emitted_samples / self._target_sr
+        )
+        out = self.process(samples)
+        if out.size == 0:
+            return out, None
+        return out, output_start_at
+
+    def flush(self) -> NDArray[np.float32]:
+        """Flush buffered tail samples at stream end and reset internal state."""
+        if self._stream is None:
+            self.reset()
+            return np.empty(0, dtype=np.float32)
+
+        tail = self._stream.resample_chunk(np.empty(0, dtype=np.float32), last=True)
+        out = np.asarray(tail, dtype=np.float32).reshape(-1)
+        if not np.all(np.isfinite(out)):
+            self.reset()
+            raise ValueError("Resampled audio tail contains non-finite values.")
+        if out.size > 0:
+            np.clip(out, -1.0, 1.0, out=out)
+        self.reset()
+        return out
 
 
 class AudioWindowBuffer:
@@ -405,6 +550,7 @@ class AudioCapture:
         blocksize: int | None = None,
         queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
         res_type: str = DEFAULT_RESAMPLE_TYPE,
+        stop_timeout: float = DEFAULT_STOP_TIMEOUT_S,
         on_error: Callable[[Exception], None] | None = None,
         stream_factory: Callable[..., Any] | None = None,
     ) -> None:
@@ -412,6 +558,9 @@ class AudioCapture:
             raise ValueError("blocksize must be a positive integer or None.")
         if queue_maxsize <= 0:
             raise ValueError("queue_maxsize must be a positive integer.")
+        if stop_timeout <= 0 or not math.isfinite(stop_timeout):
+            raise ValueError("stop_timeout must be a positive finite number.")
+        _resolve_soxr_quality(res_type)
 
         self._device = device
         self._requested_sample_rate = input_sample_rate
@@ -419,11 +568,14 @@ class AudioCapture:
         self._requested_blocksize = blocksize
         self._queue_maxsize = queue_maxsize
         self._res_type = res_type
+        self._stop_timeout = float(stop_timeout)
         self._on_error = on_error
         self._stream_factory = stream_factory
 
         self._lock = threading.Lock()
-        self._running = False
+        self._state_cond = threading.Condition(self._lock)
+        self._state: CaptureState = "stopped"
+        self._stream_releasing = False
         self._stream: Any | None = None
         self._queue: _BoundedLatestQueue | None = None
         self._worker: threading.Thread | None = None
@@ -433,10 +585,30 @@ class AudioCapture:
         self._active_blocksize: int | None = None
         self._last_dropped_blocks = 0
 
+    def _reconcile_stopped_locked(self) -> None:
+        """Transition stopping -> stopped once stream release and worker exit complete."""
+        if (
+            self._state == "stopping"
+            and not self._stream_releasing
+            and (self._worker is None or not self._worker.is_alive())
+        ):
+            self._worker = None
+            self._state = "stopped"
+            self._state_cond.notify_all()
+
+    @property
+    def state(self) -> CaptureState:
+        with self._lock:
+            self._reconcile_stopped_locked()
+            return self._state
+
     @property
     def is_running(self) -> bool:
-        with self._lock:
-            return self._running
+        return self.state == "running"
+
+    @property
+    def is_stopping(self) -> bool:
+        return self.state == "stopping"
 
     @property
     def dropped_blocks(self) -> int:
@@ -466,127 +638,187 @@ class AudioCapture:
             raise TypeError("on_chunk must be callable.")
 
         with self._lock:
-            if self._running:
+            self._reconcile_stopped_locked()
+            if self._state in ("running", "starting"):
                 return
-
-            if self._stream_factory is None:
-                sample_rate, channels = _resolve_stream_config(
-                    self._device,
-                    self._requested_sample_rate,
-                    self._requested_channels,
+            if self._state == "stopping":
+                raise RuntimeError(
+                    "AudioCapture is currently stopping; wait until cleanup "
+                    "completes before starting again."
                 )
-            else:
-                sample_rate = self._requested_sample_rate or SAMPLE_RATE_HZ
-                channels = self._requested_channels
 
-            blocksize = (
-                self._requested_blocksize
-                if self._requested_blocksize is not None
-                else max(1, int(round(sample_rate * DEFAULT_BLOCK_DURATION_S)))
-            )
-
-            raw_queue = _BoundedLatestQueue(self._queue_maxsize)
-            stop_event = threading.Event()
-            stream_factory = self._stream_factory or sd.InputStream
-
-            def _audio_callback(
-                indata: NDArray[np.float32],
-                frames: int,
-                time_info: Any,
-                status: Any,
-            ) -> None:
-                del time_info
-                block_duration = timedelta(seconds=frames / sample_rate)
-                captured_at = datetime.now(UTC) - block_duration
-                overflowed = bool(getattr(status, "input_overflow", False))
-                raw_block = _RawAudioBlock(
-                    samples=np.array(indata, dtype=np.float32, copy=True),
-                    captured_at=captured_at,
-                    overflowed=overflowed,
-                )
-                raw_queue.put_latest(raw_block)
-
-            stream = stream_factory(
-                samplerate=sample_rate,
-                blocksize=blocksize,
-                device=self._device,
-                channels=channels,
-                dtype="float32",
-                callback=_audio_callback,
-            )
-
+            self._state = "starting"
             try:
-                stream.start()
-            except Exception:
+                if self._stream_factory is None:
+                    sample_rate, channels = _resolve_stream_config(
+                        self._device,
+                        self._requested_sample_rate,
+                        self._requested_channels,
+                    )
+                else:
+                    sample_rate = self._requested_sample_rate or SAMPLE_RATE_HZ
+                    channels = self._requested_channels
+
+                blocksize = (
+                    self._requested_blocksize
+                    if self._requested_blocksize is not None
+                    else max(1, int(round(sample_rate * DEFAULT_BLOCK_DURATION_S)))
+                )
+
+                raw_queue = _BoundedLatestQueue(self._queue_maxsize)
+                stop_event = threading.Event()
+                stream_factory = self._stream_factory or sd.InputStream
+
+                def _audio_callback(
+                    indata: NDArray[np.float32],
+                    frames: int,
+                    time_info: Any,
+                    status: Any,
+                ) -> None:
+                    del time_info
+                    block_duration = timedelta(seconds=frames / sample_rate)
+                    captured_at = datetime.now(UTC) - block_duration
+                    overflowed = bool(getattr(status, "input_overflow", False))
+                    raw_block = _RawAudioBlock(
+                        samples=np.array(indata, dtype=np.float32, copy=True),
+                        captured_at=captured_at,
+                        overflowed=overflowed,
+                    )
+                    raw_queue.put_latest(raw_block)
+
+                stream = stream_factory(
+                    samplerate=sample_rate,
+                    blocksize=blocksize,
+                    device=self._device,
+                    channels=channels,
+                    dtype="float32",
+                    callback=_audio_callback,
+                )
+
                 try:
-                    stream.close()
+                    stream.start()
                 except Exception:
-                    logger.debug("Failed to close stream after start error.", exc_info=True)
-                raw_queue.close()
+                    try:
+                        stream.close()
+                    except Exception:
+                        logger.debug(
+                            "Failed to close stream after start error.", exc_info=True
+                        )
+                    raw_queue.close()
+                    raise
+
+                worker = threading.Thread(
+                    target=self._worker_loop,
+                    args=(raw_queue, stop_event, sample_rate, on_chunk),
+                    name="soundguard-audio-worker",
+                    daemon=True,
+                )
+
+                self._stream = stream
+                self._queue = raw_queue
+                self._stop_event = stop_event
+                self._worker = worker
+                self._active_sample_rate = sample_rate
+                self._active_channels = channels
+                self._active_blocksize = blocksize
+                self._last_dropped_blocks = 0
+                self._state = "running"
+
+                worker.start()
+            except Exception:
+                self._state = "stopped"
+                self._state_cond.notify_all()
                 raise
-
-            worker = threading.Thread(
-                target=self._worker_loop,
-                args=(raw_queue, stop_event, sample_rate, on_chunk),
-                name="soundguard-audio-worker",
-                daemon=True,
-            )
-
-            self._stream = stream
-            self._queue = raw_queue
-            self._stop_event = stop_event
-            self._worker = worker
-            self._active_sample_rate = sample_rate
-            self._active_channels = channels
-            self._active_blocksize = blocksize
-            self._last_dropped_blocks = 0
-            self._running = True
-
-            worker.start()
 
     def stop(self) -> None:
         """Stop capture, join the worker thread, and release the audio device."""
+        deadline = time.monotonic() + self._stop_timeout
+        owns_stream_release = False
+        stream: Any | None = None
+        raw_queue: _BoundedLatestQueue | None = None
+        worker: threading.Thread | None = None
+
         with self._lock:
-            if not self._running and self._stream is None and self._worker is None:
+            self._reconcile_stopped_locked()
+            if self._state == "stopped":
                 return
 
-            stream = self._stream
-            raw_queue = self._queue
-            worker = self._worker
-            stop_event = self._stop_event
+            if self._state == "running":
+                self._state = "stopping"
+                self._stream_releasing = True
+                owns_stream_release = True
+                stream = self._stream
+                raw_queue = self._queue
+                worker = self._worker
+                stop_event = self._stop_event
 
-            self._running = False
-            self._stream = None
-            self._worker = None
-            if raw_queue is not None:
-                self._last_dropped_blocks = raw_queue.dropped_blocks
-            self._queue = None
+                self._stream = None
+                if raw_queue is not None:
+                    self._last_dropped_blocks = raw_queue.dropped_blocks
+                self._queue = None
+            else:
+                stop_event = self._stop_event
+                while self._stream_releasing:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._state_cond.wait(timeout=remaining)
+                worker = self._worker
+                self._reconcile_stopped_locked()
+                if self._state == "stopped":
+                    return
 
         stop_event.set()
 
         close_error: Exception | None = None
-        if stream is not None:
+        if owns_stream_release:
             try:
-                stream.stop()
-            except Exception as exc:
-                close_error = exc
-                logger.warning("Error stopping audio stream: %s", exc)
-            finally:
-                try:
-                    stream.close()
-                except Exception as exc:
-                    if close_error is None:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                    except Exception as exc:
                         close_error = exc
-                    logger.warning("Error closing audio stream: %s", exc)
+                        logger.warning("Error stopping audio stream: %s", exc)
+                    finally:
+                        try:
+                            stream.close()
+                        except Exception as exc:
+                            if close_error is None:
+                                close_error = exc
+                            logger.warning("Error closing audio stream: %s", exc)
 
-        if raw_queue is not None:
-            self._last_dropped_blocks = max(
-                self._last_dropped_blocks, raw_queue.dropped_blocks
-            )
-            raw_queue.close()
+                if raw_queue is not None:
+                    with self._lock:
+                        self._last_dropped_blocks = max(
+                            self._last_dropped_blocks, raw_queue.dropped_blocks
+                        )
+                    raw_queue.close()
+            finally:
+                with self._lock:
+                    self._stream_releasing = False
+                    self._reconcile_stopped_locked()
+                    self._state_cond.notify_all()
 
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=5.0)
+            join_timeout = (
+                self._stop_timeout
+                if owns_stream_release
+                else max(0.0, deadline - time.monotonic())
+            )
+            if join_timeout > 0:
+                worker.join(timeout=join_timeout)
+
+        with self._lock:
+            if worker is not None and self._worker is worker and not worker.is_alive():
+                self._worker = None
+            self._reconcile_stopped_locked()
+            still_stopping = self._state == "stopping"
+
+        if still_stopping and worker is not threading.current_thread():
+            logger.warning(
+                "AudioCapture cleanup incomplete; retaining 'stopping' state "
+                "until stream release and worker exit finish."
+            )
 
         if close_error is not None:
             raise close_error
@@ -598,39 +830,58 @@ class AudioCapture:
         input_sr: int,
         on_chunk: Callable[[AudioChunk], None],
     ) -> None:
+        resampler = StreamingResampler(
+            orig_sr=input_sr,
+            target_sr=SAMPLE_RATE_HZ,
+            res_type=self._res_type,
+        )
         window_buffer = AudioWindowBuffer()
-        while not stop_event.is_set():
-            block, had_gap = raw_queue.get(timeout=0.1)
-            if block is None:
-                continue
+        try:
+            while not stop_event.is_set():
+                block, had_gap = raw_queue.get(timeout=0.1)
+                if block is None:
+                    continue
 
-            if had_gap:
-                logger.warning("Audio gap detected; clearing overlap buffer.")
-                window_buffer.reset()
+                if had_gap:
+                    logger.warning(
+                        "Audio gap detected; resetting resampler and overlap buffer."
+                    )
+                    resampler.reset()
+                    window_buffer.reset()
 
-            try:
-                mono = to_mono_float32(block.samples)
-                resampled = resample_to_target(
-                    mono,
-                    orig_sr=input_sr,
-                    target_sr=SAMPLE_RATE_HZ,
-                    res_type=self._res_type,
-                )
-                chunks = window_buffer.push(resampled, block.captured_at)
-            except Exception as exc:
-                logger.exception("Error preprocessing audio block.")
-                window_buffer.reset()
-                self._report_error(exc)
-                continue
-
-            for chunk in chunks:
-                if stop_event.is_set():
-                    return
                 try:
-                    on_chunk(chunk)
+                    mono = to_mono_float32(block.samples)
+                    resampled, out_captured_at = resampler.process_with_timestamp(
+                        mono,
+                        block.captured_at,
+                    )
+                    chunks = (
+                        window_buffer.push(resampled, out_captured_at)
+                        if out_captured_at is not None
+                        else []
+                    )
                 except Exception as exc:
-                    logger.exception("Unhandled error inside on_chunk callback.")
+                    logger.exception("Error preprocessing audio block.")
+                    resampler.reset()
+                    window_buffer.reset()
                     self._report_error(exc)
+                    continue
+
+                for chunk in chunks:
+                    if stop_event.is_set():
+                        return
+                    try:
+                        on_chunk(chunk)
+                    except Exception as exc:
+                        logger.exception("Unhandled error inside on_chunk callback.")
+                        self._report_error(exc)
+        finally:
+            with self._lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+                    if self._state == "stopping" and not self._stream_releasing:
+                        self._state = "stopped"
+                        self._state_cond.notify_all()
 
     def _report_error(self, exc: Exception) -> None:
         if self._on_error is not None:
@@ -654,31 +905,37 @@ _default_capture = AudioCapture()
 def start_capture(on_chunk: Callable[[AudioChunk], None]) -> None:
     """Start microphone capture using the module-level default AudioCapture."""
     with _default_capture_lock:
-        _default_capture.start(on_chunk)
+        capture = _default_capture
+    capture.start(on_chunk)
 
 
 def stop_capture() -> None:
     """Stop microphone capture and release the audio device."""
     with _default_capture_lock:
-        _default_capture.stop()
+        capture = _default_capture
+    capture.stop()
 
 
 def get_dropped_blocks() -> int:
     """Return the number of dropped raw blocks for the default capture instance."""
     with _default_capture_lock:
-        return _default_capture.dropped_blocks
+        capture = _default_capture
+    return capture.dropped_blocks
 
 
 def is_capturing() -> bool:
     """Return True if the default capture instance is currently running."""
     with _default_capture_lock:
-        return _default_capture.is_running
+        capture = _default_capture
+    return capture.is_running
 
 
 def set_capture(capture: AudioCapture | None = None) -> AudioCapture:
     """Replace the module-level capture instance (useful for controller/testing)."""
     global _default_capture
     with _default_capture_lock:
-        _default_capture.stop()
-        _default_capture = capture if capture is not None else AudioCapture()
-        return _default_capture
+        previous = _default_capture
+        replacement = capture if capture is not None else AudioCapture()
+        _default_capture = replacement
+    previous.stop()
+    return replacement

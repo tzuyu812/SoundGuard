@@ -15,6 +15,7 @@ from soundguard.audio import (
     OVERLAP_SAMPLES,
     AudioCapture,
     AudioWindowBuffer,
+    StreamingResampler,
     _BoundedLatestQueue,
     _RawAudioBlock,
     compute_spectrum,
@@ -507,4 +508,246 @@ def test_audio_capture_closes_stream_if_start_raises() -> None:
     assert not capture.is_running
     assert len(created) == 1
     assert created[0].closed
+
+
+# ---------------------------------------------------------------------------
+# Stateful streaming resampling & seam/sample-count accuracy tests
+# ---------------------------------------------------------------------------
+
+
+def test_streaming_resampler_matches_whole_signal_count_and_seams_44100_1024() -> None:
+    orig_sr = 44_100
+    block_frames = 1_024
+    num_blocks = 100
+    total_frames = block_frames * num_blocks
+
+    t = np.arange(total_frames, dtype=np.float64) / orig_sr
+    signal = (
+        0.5 * np.sin(2.0 * np.pi * 440.0 * t)
+        + 0.25 * np.sin(2.0 * np.pi * 1_200.0 * t)
+    ).astype(np.float32)
+
+    whole = resample_to_target(signal, orig_sr=orig_sr, target_sr=SAMPLE_RATE_HZ)
+
+    resampler = StreamingResampler(orig_sr=orig_sr, target_sr=SAMPLE_RATE_HZ)
+    parts: list[np.ndarray] = []
+    for idx in range(num_blocks):
+        block = signal[idx * block_frames : (idx + 1) * block_frames]
+        parts.append(resampler.process(block))
+    parts.append(resampler.flush())
+    streamed = np.concatenate(parts)
+
+    assert streamed.dtype == np.float32
+    assert streamed.size == whole.size
+    np.testing.assert_allclose(streamed, whole, atol=1e-5)
+
+
+def test_streaming_resampler_aligns_timestamp_across_zero_output_initial_blocks() -> None:
+    orig_sr = 44_100
+    block_frames = 128
+    t0 = datetime(2026, 12, 10, 0, 0, 0, tzinfo=UTC)
+
+    resampler = StreamingResampler(orig_sr=orig_sr, target_sr=SAMPLE_RATE_HZ)
+    first_ts: datetime | None = None
+    second_ts: datetime | None = None
+    first_len = 0
+
+    for idx in range(30):
+        block = np.zeros(block_frames, dtype=np.float32)
+        block_ts = t0 + timedelta(seconds=(idx * block_frames) / orig_sr)
+        out, out_ts = resampler.process_with_timestamp(block, block_ts)
+        if out.size > 0:
+            if first_ts is None:
+                first_ts = out_ts
+                first_len = out.size
+            elif second_ts is None:
+                second_ts = out_ts
+                break
+
+    assert first_ts == t0
+    assert second_ts == t0 + timedelta(seconds=first_len / SAMPLE_RATE_HZ)
+
+
+def test_streaming_resampler_reset_clears_filter_state_and_timeline() -> None:
+    orig_sr = 44_100
+    t0 = datetime(2026, 12, 10, 0, 0, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(seconds=5)
+
+    resampler = StreamingResampler(orig_sr=orig_sr, target_sr=SAMPLE_RATE_HZ)
+    tone = np.full(2_048, 0.8, dtype=np.float32)
+    resampler.process_with_timestamp(tone, t0)
+    assert resampler.emitted_samples > 0
+
+    resampler.reset()
+    assert resampler.emitted_samples == 0
+
+    silence = np.zeros(4_410, dtype=np.float32)
+    out, out_ts = resampler.process_with_timestamp(silence, t1)
+    assert out_ts == t1
+    assert out.size > 0
+    np.testing.assert_array_equal(out, np.zeros(out.size, dtype=np.float32))
+
+
+def test_audio_capture_44100_1024_blocks_matches_whole_signal_chunks() -> None:
+    orig_sr = 44_100
+    block_frames = 1_024
+    num_blocks = 100
+    total_frames = block_frames * num_blocks
+
+    t = np.arange(total_frames, dtype=np.float64) / orig_sr
+    signal = (0.6 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32)
+    whole = resample_to_target(signal, orig_sr=orig_sr, target_sr=SAMPLE_RATE_HZ)
+
+    created_streams: list[FakeInputStream] = []
+
+    def factory(**kwargs: Any) -> FakeInputStream:
+        stream = FakeInputStream(**kwargs)
+        created_streams.append(stream)
+        return stream
+
+    received: list[AudioChunk] = []
+    capture = AudioCapture(
+        input_sample_rate=orig_sr,
+        channels=1,
+        blocksize=block_frames,
+        queue_maxsize=num_blocks + 8,
+        stream_factory=factory,
+    )
+    capture.start(received.append)
+    try:
+        stream = created_streams[0]
+        for idx in range(num_blocks):
+            stream.emit(signal[idx * block_frames : (idx + 1) * block_frames])
+
+        # 102,400 @ 44.1 kHz -> ~36,709 streamed samples before flush -> 3 full windows
+        # (15600 + 2 * 7680 = 30960 <= 36709).
+        assert _wait_for(lambda: len(received) >= 3), f"Got {len(received)} chunks"
+        for idx, chunk in enumerate(received):
+            validate_audio_chunk(chunk)
+            start = idx * HOP_SAMPLES
+            expected = whole[start : start + WINDOW_SAMPLES]
+            np.testing.assert_allclose(chunk["samples"], expected, atol=1e-5)
+            if idx > 0:
+                gap = chunk["captured_at"] - received[idx - 1]["captured_at"]
+                assert gap == timedelta(seconds=HOP_SAMPLES / SAMPLE_RATE_HZ)
+    finally:
+        capture.stop()
+
+
+# ---------------------------------------------------------------------------
+# Stopping state & restart race-condition tests
+# ---------------------------------------------------------------------------
+
+
+def test_audio_capture_rejects_start_while_stream_is_stopping() -> None:
+    entered_stop = threading.Event()
+    allow_stop = threading.Event()
+    created_streams: list[FakeInputStream] = []
+
+    class SlowStoppingStream(FakeInputStream):
+        def stop(self) -> None:
+            super().stop()
+            entered_stop.set()
+            allow_stop.wait(timeout=2.0)
+
+    def factory(**kwargs: Any) -> FakeInputStream:
+        stream = SlowStoppingStream(**kwargs)
+        created_streams.append(stream)
+        return stream
+
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stream_factory=factory,
+    )
+    capture.start(lambda chunk: None)
+    assert capture.state == "running"
+    assert len(created_streams) == 1
+
+    stop_thread_1 = threading.Thread(target=capture.stop)
+    stop_thread_1.start()
+    assert entered_stop.wait(timeout=1.0)
+
+    assert capture.state == "stopping"
+    assert capture.is_stopping
+    assert not capture.is_running
+
+    # Restarting before old stream finishes stopping/closing must be rejected.
+    with pytest.raises(RuntimeError, match="stopping"):
+        capture.start(lambda chunk: None)
+    assert len(created_streams) == 1
+
+    # A concurrent stop() must wait without double-stopping or double-closing.
+    stop_thread_2 = threading.Thread(target=capture.stop)
+    stop_thread_2.start()
+
+    allow_stop.set()
+    stop_thread_1.join(timeout=2.0)
+    stop_thread_2.join(timeout=2.0)
+    assert not stop_thread_1.is_alive()
+    assert not stop_thread_2.is_alive()
+
+    assert capture.state == "stopped"
+    assert not capture.is_stopping
+    assert created_streams[0].stop_calls == 1
+    assert created_streams[0].close_calls == 1
+
+    # Once cleanup finishes, start() succeeds with a fresh stream.
+    capture.start(lambda chunk: None)
+    assert capture.state == "running"
+    assert len(created_streams) == 2
+    capture.stop()
+    assert created_streams[1].closed
+
+
+def test_audio_capture_retains_stopping_state_after_worker_join_timeout() -> None:
+    entered_callback = threading.Event()
+    release_callback = threading.Event()
+    created_streams: list[FakeInputStream] = []
+
+    def factory(**kwargs: Any) -> FakeInputStream:
+        stream = FakeInputStream(**kwargs)
+        created_streams.append(stream)
+        return stream
+
+    def blocking_consumer(chunk: AudioChunk) -> None:
+        del chunk
+        entered_callback.set()
+        release_callback.wait(timeout=2.0)
+
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=WINDOW_SAMPLES,
+        stop_timeout=0.05,
+        stream_factory=factory,
+    )
+    capture.start(blocking_consumer)
+    try:
+        created_streams[0].emit(np.zeros(WINDOW_SAMPLES, dtype=np.float32))
+        assert entered_callback.wait(timeout=1.0)
+
+        # Worker stays blocked past stop_timeout -> stop() returns while keeping stopping state.
+        capture.stop()
+        assert created_streams[0].stopped and created_streams[0].closed
+        assert capture.state == "stopping"
+        assert capture.is_stopping
+        assert not capture.is_running
+
+        with pytest.raises(RuntimeError, match="stopping"):
+            capture.start(lambda chunk: None)
+        assert len(created_streams) == 1
+
+        # Once the slow worker exits, capture returns to stopped and accepts restart.
+        release_callback.set()
+        assert _wait_for(lambda: capture.state == "stopped", timeout=1.0)
+
+        capture.start(lambda chunk: None)
+        assert capture.state == "running"
+        assert len(created_streams) == 2
+    finally:
+        release_callback.set()
+        capture.stop()
+
 
