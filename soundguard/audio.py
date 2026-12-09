@@ -695,36 +695,54 @@ class AudioCapture:
                     callback=_audio_callback,
                 )
 
+                stream_started = False
                 try:
                     stream.start()
+                    stream_started = True
+
+                    worker = threading.Thread(
+                        target=self._worker_loop,
+                        args=(raw_queue, stop_event, sample_rate, on_chunk),
+                        name="soundguard-audio-worker",
+                        daemon=True,
+                    )
+
+                    self._stream = stream
+                    self._queue = raw_queue
+                    self._stop_event = stop_event
+                    self._worker = worker
+                    self._active_sample_rate = sample_rate
+                    self._active_channels = channels
+                    self._active_blocksize = blocksize
+                    self._last_dropped_blocks = 0
+                    self._state = "running"
+
+                    worker.start()
                 except Exception:
+                    stop_event.set()
+                    if stream_started:
+                        try:
+                            stream.stop()
+                        except Exception:
+                            logger.debug(
+                                "Failed to stop stream after start error.",
+                                exc_info=True,
+                            )
                     try:
                         stream.close()
                     except Exception:
                         logger.debug(
-                            "Failed to close stream after start error.", exc_info=True
+                            "Failed to close stream after start error.",
+                            exc_info=True,
                         )
                     raw_queue.close()
+                    self._stream = None
+                    self._queue = None
+                    self._worker = None
+                    self._active_sample_rate = None
+                    self._active_channels = None
+                    self._active_blocksize = None
                     raise
-
-                worker = threading.Thread(
-                    target=self._worker_loop,
-                    args=(raw_queue, stop_event, sample_rate, on_chunk),
-                    name="soundguard-audio-worker",
-                    daemon=True,
-                )
-
-                self._stream = stream
-                self._queue = raw_queue
-                self._stop_event = stop_event
-                self._worker = worker
-                self._active_sample_rate = sample_rate
-                self._active_channels = channels
-                self._active_blocksize = blocksize
-                self._last_dropped_blocks = 0
-                self._state = "running"
-
-                worker.start()
             except Exception:
                 self._state = "stopped"
                 self._state_cond.notify_all()
@@ -905,8 +923,7 @@ _default_capture = AudioCapture()
 def start_capture(on_chunk: Callable[[AudioChunk], None]) -> None:
     """Start microphone capture using the module-level default AudioCapture."""
     with _default_capture_lock:
-        capture = _default_capture
-    capture.start(on_chunk)
+        _default_capture.start(on_chunk)
 
 
 def stop_capture() -> None:
@@ -931,11 +948,25 @@ def is_capturing() -> bool:
 
 
 def set_capture(capture: AudioCapture | None = None) -> AudioCapture:
-    """Replace the module-level capture instance (useful for controller/testing)."""
+    """Replace the module-level capture instance while capture is stopped.
+
+    Intended for dependency injection and testing; raises RuntimeError if either
+    the active default capture or the replacement instance is not stopped.
+    """
     global _default_capture
+    if capture is not None and not isinstance(capture, AudioCapture):
+        raise TypeError("capture must be an AudioCapture instance or None.")
     with _default_capture_lock:
         previous = _default_capture
+        if previous.state != "stopped":
+            raise RuntimeError(
+                f"Cannot replace capture while current capture is '{previous.state}'; "
+                "call stop_capture() and wait until it is stopped first."
+            )
+        if capture is not None and capture.state != "stopped":
+            raise RuntimeError(
+                f"Replacement capture must be in 'stopped' state, got '{capture.state}'."
+            )
         replacement = capture if capture is not None else AudioCapture()
         _default_capture = replacement
-    previous.stop()
     return replacement

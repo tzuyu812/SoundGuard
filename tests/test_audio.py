@@ -459,6 +459,7 @@ def test_module_level_start_and_stop_capture_facades() -> None:
         assert not audio.is_capturing()
         assert created_streams[0].closed
     finally:
+        stop_capture()
         audio.set_capture(None)
 
 
@@ -749,5 +750,136 @@ def test_audio_capture_retains_stopping_state_after_worker_join_timeout() -> Non
     finally:
         release_callback.set()
         capture.stop()
+
+
+def test_audio_capture_cleans_up_stream_if_worker_start_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[FakeInputStream] = []
+
+    def factory(**kwargs: Any) -> FakeInputStream:
+        stream = FakeInputStream(**kwargs)
+        created.append(stream)
+        return stream
+
+    original_thread_start = threading.Thread.start
+    attempts = {"count": 0}
+
+    def fail_once(self: threading.Thread) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("cannot start worker thread")
+        original_thread_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_once)
+
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=WINDOW_SAMPLES,
+        stream_factory=factory,
+    )
+
+    with pytest.raises(RuntimeError, match="cannot start worker thread"):
+        capture.start(lambda chunk: None)
+
+    assert capture.state == "stopped"
+    assert not capture.is_running
+    assert capture.input_sample_rate is None
+    assert capture.channels is None
+    assert capture.blocksize is None
+    assert len(created) == 1
+    assert created[0].started
+    assert created[0].stopped
+    assert created[0].closed
+    assert created[0].stop_calls == 1
+    assert created[0].close_calls == 1
+
+    # Subsequent start must succeed cleanly with a fresh stream and worker.
+    received: list[AudioChunk] = []
+    capture.start(received.append)
+    try:
+        assert capture.state == "running"
+        assert len(created) == 2
+        created[1].emit(np.zeros(WINDOW_SAMPLES, dtype=np.float32))
+        assert _wait_for(lambda: len(received) == 1)
+        validate_audio_chunk(received[0])
+    finally:
+        capture.stop()
+    assert created[1].closed
+
+
+def test_set_capture_rejects_replacement_unless_stopped() -> None:
+    entered_callback = threading.Event()
+    release_callback = threading.Event()
+    created_streams: list[FakeInputStream] = []
+
+    def factory(**kwargs: Any) -> FakeInputStream:
+        stream = FakeInputStream(**kwargs)
+        created_streams.append(stream)
+        return stream
+
+    def blocking_consumer(chunk: AudioChunk) -> None:
+        del chunk
+        entered_callback.set()
+        release_callback.wait(timeout=2.0)
+
+    primary = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=WINDOW_SAMPLES,
+        stop_timeout=0.05,
+        stream_factory=factory,
+    )
+    other = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=WINDOW_SAMPLES,
+        stream_factory=factory,
+    )
+
+    audio.set_capture(primary)
+    try:
+        start_capture(blocking_consumer)
+        assert audio.is_capturing()
+
+        # Running default capture cannot be replaced.
+        with pytest.raises(RuntimeError, match="running"):
+            audio.set_capture(other)
+        with pytest.raises(RuntimeError, match="running"):
+            audio.set_capture(None)
+        assert audio.is_capturing()
+
+        # Stopping default capture (still winding down) cannot be replaced either.
+        created_streams[0].emit(np.zeros(WINDOW_SAMPLES, dtype=np.float32))
+        assert entered_callback.wait(timeout=1.0)
+        stop_capture()
+        assert primary.state == "stopping"
+        with pytest.raises(RuntimeError, match="stopping"):
+            audio.set_capture(other)
+
+        # Wait until primary fully stops.
+        release_callback.set()
+        assert _wait_for(lambda: primary.state == "stopped", timeout=1.0)
+
+        # Replacement capture itself must also be in 'stopped' state.
+        other.start(lambda chunk: None)
+        try:
+            with pytest.raises(RuntimeError, match="stopped"):
+                audio.set_capture(other)
+        finally:
+            other.stop()
+
+        # Once both are stopped, replacement succeeds.
+        assert audio.set_capture(other) is other
+        assert audio.set_capture(None) is not other
+    finally:
+        release_callback.set()
+        other.stop()
+        primary.stop()
+        _wait_for(lambda: primary.state == "stopped", timeout=1.0)
+        stop_capture()
+        audio.set_capture(None)
+
 
 
