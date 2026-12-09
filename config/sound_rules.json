@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "max_gap_seconds": 1.5,
+  "labels": {
+    "car_horn": {
+      "min_consecutive": 2,
+      "cooldown_seconds": 5.0
+    },
+    "smoke_alarm": {
+      "min_consecutive": 2,
+      "cooldown_seconds": 15.0
+    },
+    "glass_break": {
+      "min_consecutive": 1,
+      "cooldown_seconds": 10.0
+    }
+  },
+  "modes": {
+    "general": {
+      "car_horn": {"low": 0.25, "medium": 0.45, "high": 0.7},
+      "smoke_alarm": {"low": 0.2, "medium": 0.4, "high": 0.6},
+      "glass_break": {"low": 0.3, "medium": 0.5, "high": 0.75}
+    },
+    "indoor": {
+      "car_horn": {"low": 0.4, "medium": 0.7},
+      "smoke_alarm": {"low": 0.15, "medium": 0.3, "high": 0.5},
+      "glass_break": {"low": 0.25, "medium": 0.4, "high": 0.6}
+    },
+    "outdoor": {
+      "car_horn": {"low": 0.2, "medium": 0.35, "high": 0.55},
+      "smoke_alarm": {"low": 0.3, "medium": 0.5, "high": 0.7},
+      "glass_break": {"low": 0.35, "medium": 0.55, "high": 0.8}
+    }
+  }
+}
