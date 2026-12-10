@@ -1,0 +1,494 @@
+"""在背景協調收音、辨識、警示與事件儲存。"""
+
+from collections import deque
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import replace
+from datetime import UTC, datetime
+import logging
+from threading import Condition, Event, Lock, Thread
+from time import monotonic, sleep
+from typing import Protocol
+from uuid import uuid4
+
+from soundguard.controller import HISTORY_LIMIT, MonitoringSnapshot, Spectrum
+from soundguard.contracts import (
+    HOP_SAMPLES,
+    SAMPLE_RATE_HZ,
+    AlertEvent,
+    AudioChunk,
+    ClassificationResult,
+    Mode,
+)
+
+logger = logging.getLogger(__name__)
+AUDIO_QUEUE_SIZE = 2
+CAPTURE_CLEANUP_TIMEOUT = 6.0
+_HOP_SECONDS = HOP_SAMPLES / SAMPLE_RATE_HZ
+_microphone_lock = Lock()
+_microphone_quarantined = Event()
+
+
+class Capture(Protocol):
+    @property
+    def state(self) -> str: ...
+    @property
+    def dropped_blocks(self) -> int: ...
+    def start(self, on_chunk: Callable[[AudioChunk], None]) -> None: ...
+    def stop(self) -> None: ...
+
+
+class Classifier(Protocol):
+    def load_model(self) -> None: ...
+    def classify(self, chunk: AudioChunk) -> ClassificationResult: ...
+
+
+class AlertProcessor(Protocol):
+    def evaluate(self, result: ClassificationResult, mode: Mode, detected_at: datetime) -> list[AlertEvent]: ...
+    def break_continuity(self, mode: Mode, at: datetime) -> None: ...
+
+
+class EventStore(Protocol):
+    def save_event(self, event: AlertEvent) -> None: ...
+    def get_event(self, event_id: str) -> AlertEvent | None: ...
+    def list_events(self, limit: int) -> list[AlertEvent]: ...
+    def list_unacknowledged(self) -> list[AlertEvent]: ...
+    def acknowledge(self, event_id: str, at: datetime) -> AlertEvent | None: ...
+
+
+CaptureFactory = Callable[[Callable[[Exception], None], Callable[[], None]], Capture]
+StoreFactory = Callable[[], AbstractContextManager[EventStore]]
+
+
+class RealController:
+    def __init__(
+        self,
+        capture_factory: CaptureFactory,
+        classifier: Classifier | None,
+        alerts: AlertProcessor,
+        open_store: StoreFactory | None,
+        compute_spectrum: Callable[[AudioChunk], Spectrum],
+        *,
+        cleanup_timeout: float = CAPTURE_CLEANUP_TIMEOUT,
+    ) -> None:
+        self._capture_factory = capture_factory
+        self._classifier = classifier
+        self._alerts = alerts
+        self._open_store = open_store
+        self._compute_spectrum = compute_spectrum
+        self._cleanup_timeout = cleanup_timeout
+        self._condition = Condition()
+        self._worker: Thread | None = None
+        self._chunks: deque[tuple[AudioChunk, bool]] = deque()
+        self._confirmations: dict[str, datetime] = {}
+        self._stop_requested = False
+        self._start_requested = False
+        self._history_requested = False
+        self._gap = False
+        self._capture_error: Exception | None = None
+        self._model_loaded = False
+        self._run = 0
+        self._unavailable = "真實監測需要正式分類器與事件儲存模組。" if (
+            classifier is None or open_store is None
+        ) else None
+        self._snapshot = MonitoringSnapshot(
+            "error" if self._unavailable else "stopped",
+            "general", None, None, None, [], error=self._unavailable,
+            pending_events=[], unsaved_events=[], can_start=self._unavailable is None,
+        )
+
+    def start(self) -> None:
+        with self._condition:
+            if not self._snapshot.can_start or self._snapshot.status not in ("stopped", "error"):
+                return
+            self._start_requested = True
+            self._stop_requested = False
+            self._capture_error = None
+            self._gap = False
+            self._chunks.clear()
+            self._run += 1
+            self._update(
+                status="starting", error=None, dropped_blocks=0, dropped_windows=0,
+                latest_audio=None, spectrum=None, classification=None,
+            )
+            self._schedule()
+
+    def stop(self) -> None:
+        with self._condition:
+            if self._snapshot.status in ("starting", "running"):
+                self._stop_requested = True
+                self._update(status="stopping")
+                self._condition.notify_all()
+
+    def set_mode(self, mode: Mode) -> None:
+        with self._condition:
+            self._update(mode=mode)
+
+    def acknowledge(self, event_id: str) -> None:
+        with self._condition:
+            if self._open_store is None or any(
+                event["event_id"] == event_id for event in self._snapshot.unsaved_events or []
+            ):
+                # 未儲存時收到的確認不能延後套用到補寫成功的事件。
+                return
+            self._confirmations.setdefault(event_id, datetime.now(UTC))
+            self._schedule()
+
+    def refresh_history(self) -> None:
+        with self._condition:
+            if self._open_store is not None:
+                self._history_requested = True
+                self._schedule()
+
+    def get_snapshot(self) -> MonitoringSnapshot:
+        with self._condition:
+            snapshot = self._snapshot
+        # 大量歷史的複製在鎖外做，避免讓音訊回呼等待。
+        return replace(
+            snapshot,
+            latest_audio=snapshot.latest_audio.copy() if snapshot.latest_audio else None,
+            classification={
+                "chunk_id": snapshot.classification["chunk_id"],
+                "predictions": [item.copy() for item in snapshot.classification["predictions"]],
+            } if snapshot.classification else None,
+            recent_events=[event.copy() for event in snapshot.recent_events],
+            pending_events=[event.copy() for event in snapshot.pending_events or []],
+            unsaved_events=[event.copy() for event in snapshot.unsaved_events or []],
+        )
+
+    def _update(self, **changes: object) -> None:
+        # 呼叫端持有鎖，讓畫面一次讀到完整快照。
+        self._snapshot = replace(self._snapshot, **changes)
+
+    def _schedule(self) -> None:
+        if self._worker is None:
+            worker = Thread(target=self._work, name="soundguard-monitor", daemon=True)
+            self._worker = worker
+            try:
+                worker.start()
+            except RuntimeError:
+                self._worker = None
+                self._start_requested = False
+                self._update(status="error", error="無法啟動背景工作。")
+                logger.exception("無法啟動監測工作。")
+        self._condition.notify_all()
+
+    def _enqueue(self, run: int, chunk: AudioChunk) -> None:
+        with self._condition:
+            if run != self._run or self._stop_requested or self._snapshot.status not in ("starting", "running"):
+                return
+            # 只保留最新兩個待推論視窗，收音端不用等模型。
+            if len(self._chunks) == AUDIO_QUEUE_SIZE:
+                self._chunks.popleft()
+                first_chunk, _ = self._chunks[0]
+                self._chunks[0] = first_chunk, True
+                self._update(dropped_windows=self._snapshot.dropped_windows + 1)
+            self._chunks.append((chunk, self._gap))
+            self._gap = False
+            self._condition.notify()
+
+    def _signal_gap(self, run: int) -> None:
+        with self._condition:
+            if run == self._run:
+                self._gap = True
+
+    def _signal_error(self, run: int, error: Exception) -> None:
+        with self._condition:
+            if run == self._run and self._snapshot.status in ("starting", "running"):
+                self._capture_error = error
+                self._condition.notify()
+
+    def _work(self) -> None:
+        assert self._open_store is not None
+        stage = "讀取事件紀錄"
+        failure = None
+        try:
+            with self._open_store() as store:
+                with self._condition:
+                    self._history_requested = False
+                self._reload_history(store)
+                while True:
+                    with self._condition:
+                        request = None
+                        refresh = False
+                        if self._start_requested:
+                            self._start_requested = False
+                            run = self._run
+                        else:
+                            run = None
+                            request = next(iter(self._confirmations.items()), None)
+                            if request:
+                                del self._confirmations[request[0]]
+                            elif self._history_requested:
+                                self._history_requested = False
+                                refresh = True
+                    if run is not None:
+                        stage = "監測"
+                        self._monitor(store, run)
+                        with self._condition:
+                            self._update(status="stopped")
+                    elif request:
+                        stage = "儲存確認狀態"
+                        self._confirm(store, *request)
+                    elif refresh:
+                        stage = "重新讀取事件紀錄"
+                        self._reload_history(store)
+                    else:
+                        break
+                stage = "關閉事件儲存"
+        except Exception as exc:
+            logger.exception("背景作業失敗：%s", stage)
+            failure = f"{stage}失敗：{exc}"
+        finally:
+            with self._condition:
+                self._worker = None
+                # 結束工作前剛送到的操作由下一輪接手。
+                if failure is not None:
+                    self._start_requested = False
+                    self._history_requested = False
+                    self._confirmations.clear()
+                    self._update(status="error", error=failure)
+                elif self._start_requested or self._confirmations or self._history_requested:
+                    self._schedule()
+
+    def _monitor(self, store: EventStore, run: int) -> None:
+        assert self._classifier is not None
+        capture = None
+        capture_started = False
+        owns_device = False
+        stage = "儲存尚未寫入的警示"
+        try:
+            if self._cancelled():
+                return
+            for event in self.get_snapshot().unsaved_events or []:
+                self._persist(store, event)
+            if self._cancelled():
+                return
+            stage = "取得麥克風"
+            owns_device = _microphone_lock.acquire(blocking=False)
+            if not owns_device:
+                if _microphone_quarantined.is_set():
+                    with self._condition:
+                        self._update(can_start=False)
+                    raise RuntimeError("先前無法確認麥克風已釋放。請停止並重新啟動 SoundGuard 的 Python 程序。")
+                raise RuntimeError("麥克風正由另一個工作階段使用。")
+            stage = "載入分類模型"
+            if not self._model_loaded:
+                self._classifier.load_model()
+                self._model_loaded = True
+            if self._cancelled():
+                return
+            stage = "啟動音訊裝置"
+            capture = self._capture_factory(
+                lambda error: self._signal_error(run, error), lambda: self._signal_gap(run)
+            )
+            capture.start(lambda chunk: self._enqueue(run, chunk))
+            capture_started = True
+            with self._condition:
+                if not self._stop_requested:
+                    self._update(status="running")
+            stage = "處理音訊、警示或事件寫入"
+            self._consume(store, capture)
+        except Exception as exc:
+            raise RuntimeError(f"{stage}：{exc}") from exc
+        finally:
+            try:
+                if capture is not None:
+                    with self._condition:
+                        self._update(status="stopping")
+                    try:
+                        dropped_blocks = self._close_capture(capture)
+                        if not capture_started:
+                            # A 的啟動例外未區分「裝置從未開啟」和「回收失敗」。
+                            raise RuntimeError("音訊裝置啟動失敗，無法確認釋放結果。")
+                    except Exception as exc:
+                        # 清理結果不明時保留程序鎖，連其他 Session 也不能再開裝置。
+                        owns_device = False
+                        _microphone_quarantined.set()
+                        with self._condition:
+                            self._update(can_start=False)
+                        raise RuntimeError(
+                            f"{exc} 麥克風已鎖定，請停止並重新啟動 SoundGuard 的 Python 程序。"
+                        ) from exc
+                    with self._condition:
+                        self._update(dropped_blocks=dropped_blocks)
+            finally:
+                if owns_device:
+                    _microphone_lock.release()
+                with self._condition:
+                    self._chunks.clear()
+                    self._update(latest_audio=None, spectrum=None, classification=None)
+
+    def _close_capture(self, capture: Capture) -> int:
+        # 底層 stop() 也可能卡住，讓監測工作和資料庫能在期限內結束。
+        deadline = monotonic() + self._cleanup_timeout
+        outcome: list[int | Exception] = []
+
+        def close() -> None:
+            try:
+                capture.stop()
+                while capture.state == "stopping":
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("音訊裝置清理逾時。")
+                    sleep(min(0.05, remaining))
+                if capture.state != "stopped":
+                    raise RuntimeError("無法確認音訊裝置已釋放。")
+                dropped_blocks = capture.dropped_blocks
+                if monotonic() > deadline:
+                    raise TimeoutError("音訊裝置清理逾時。")
+                outcome.append(dropped_blocks)
+            except Exception as exc:
+                outcome.append(exc)
+
+        cleanup = Thread(target=close, name="soundguard-audio-cleanup", daemon=True)
+        cleanup.start()
+        cleanup.join(timeout=max(0, deadline - monotonic()))
+        if cleanup.is_alive() or not outcome:
+            raise TimeoutError("音訊裝置清理逾時。")
+        result = outcome[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def _cancelled(self) -> bool:
+        with self._condition:
+            if self._capture_error is not None:
+                raise self._capture_error
+            return self._stop_requested
+
+    def _consume(self, store: EventStore, capture: Capture) -> None:
+        assert self._classifier is not None
+        previous: AudioChunk | None = None
+        previous_drops = 0
+        needs_gap = True
+        while True:
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: self._stop_requested or self._capture_error is not None
+                    or self._confirmations or self._history_requested or self._chunks
+                )
+                if self._capture_error is not None:
+                    raise self._capture_error
+                if self._stop_requested:
+                    return
+                request = next(iter(self._confirmations.items()), None)
+                refresh = False
+                if request:
+                    del self._confirmations[request[0]]
+                elif self._history_requested:
+                    self._history_requested = False
+                    refresh = True
+                else:
+                    chunk, queued_gap = self._chunks.popleft()
+                    mode = self._snapshot.mode
+            if request:
+                self._confirm(store, *request)
+                continue
+            if refresh:
+                self._reload_history(store)
+                continue
+
+            raw_drops = capture.dropped_blocks
+            needs_gap |= queued_gap or raw_drops != previous_drops
+            previous_drops = raw_drops
+            if previous is not None:
+                delta = (chunk["captured_at"] - previous["captured_at"]).total_seconds()
+                if chunk["chunk_id"] == previous["chunk_id"] or delta <= 0:
+                    needs_gap = True
+                    continue
+                needs_gap |= abs(delta - _HOP_SECONDS) > _HOP_SECONDS / 2
+            result = self._classifier.classify(chunk)
+            if result["chunk_id"] != chunk["chunk_id"]:
+                raise ValueError("分類結果的 chunk_id 與音訊不一致。")
+            spectrum = self._compute_spectrum(chunk)
+            if needs_gap:
+                if self._cancelled():
+                    return
+                self._alerts.break_continuity(mode, chunk["captured_at"])
+                needs_gap = False
+            # 進入警示判斷前最後檢查一次。已開始判斷的事件可以完成儲存。
+            if self._cancelled():
+                return
+            events = self._alerts.evaluate(result, mode, chunk["captured_at"])
+            previous = chunk
+            # 複製最新訊號，避免上游重用陣列時影響 UI。
+            audio = chunk.copy()
+            audio["samples"] = audio["samples"].copy()
+            audio["samples"].setflags(write=False)
+            spectrum = (spectrum[0].copy(), spectrum[1].copy())
+            for values in spectrum:
+                values.setflags(write=False)
+            with self._condition:
+                self._update(
+                    latest_audio=audio, spectrum=spectrum,
+                    classification={"chunk_id": result["chunk_id"],
+                                    "predictions": [item.copy() for item in result["predictions"]]},
+                    dropped_blocks=raw_drops, unsaved_events=[event.copy() for event in events],
+                )
+            for event in events:
+                self._persist(store, event)
+
+    def _persist(self, store: EventStore, event: AlertEvent) -> None:
+        try:
+            store.save_event(event.copy())
+            # 補寫可能命中同一個 ID，畫面以儲存後的紀錄為準。
+            saved = store.get_event(event["event_id"])
+            if saved is None:
+                raise RuntimeError("找不到已寫入的事件。")
+        except Exception as exc:
+            raise RuntimeError(f"警示尚未儲存：{exc}") from exc
+        with self._condition:
+            remaining = [item for item in self._snapshot.unsaved_events or []
+                         if item["event_id"] != event["event_id"]]
+            self._update(unsaved_events=remaining)
+            self._record_saved(saved)
+
+    def _confirm(self, store: EventStore, event_id: str, at: datetime) -> None:
+        event = store.acknowledge(event_id, at)
+        if event is not None:
+            with self._condition:
+                self._record_saved(event)
+
+    def _record_saved(self, event: AlertEvent) -> None:
+        def merge(events: list[AlertEvent]) -> list[AlertEvent]:
+            remaining = [item for item in events if item["event_id"] != event["event_id"]]
+            return sorted([event.copy(), *remaining], key=lambda item: item["detected_at"], reverse=True)
+
+        pending = merge(self._snapshot.pending_events or [])
+        self._update(
+            recent_events=merge(self._snapshot.recent_events)[:HISTORY_LIMIT],
+            pending_events=[item for item in pending if item["status"] == "active"],
+        )
+
+    def _reload_history(self, store: EventStore) -> None:
+        recent = [event.copy() for event in store.list_events(HISTORY_LIMIT)]
+        pending = [event.copy() for event in store.list_unacknowledged()]
+        with self._condition:
+            self._update(recent_events=recent, pending_events=pending)
+
+
+class _AlertEngineAdapter:
+    def __init__(self) -> None:
+        from soundguard.alert_engine import AlertEngine
+
+        self._engine = AlertEngine()
+
+    def evaluate(self, result: ClassificationResult, mode: Mode, detected_at: datetime) -> list[AlertEvent]:
+        return self._engine.evaluate(result, mode, detected_at)
+
+    def break_continuity(self, mode: Mode, at: datetime) -> None:
+        # 目前 C 以空結果清除連擊，保留冷卻與既有警示。
+        self._engine.evaluate({"chunk_id": f"gap-{uuid4().hex}", "predictions": []}, mode, at)
+
+
+def create_real_controller(
+    classifier: Classifier | None = None, open_store: StoreFactory | None = None
+) -> RealController:
+    from soundguard.audio import AudioCapture, compute_spectrum
+
+    def open_capture(on_error: Callable[[Exception], None], on_gap: Callable[[], None]) -> Capture:
+        # A 尚未公開斷點回呼，現階段另用區塊遺失量與視窗時間推斷。
+        return AudioCapture(on_error=on_error)
+
+    return RealController(open_capture, classifier, _AlertEngineAdapter(), open_store, compute_spectrum)
