@@ -117,8 +117,10 @@ def test_glass_break_alerts_on_one_window(engine):
 
 
 def test_mock_classification_triggers_after_second_window(engine):
+    # Each window has its own chunk_id; the fixture is reused for its scores.
     first = engine.evaluate(mock_classification(), "outdoor", T0)
-    second = engine.evaluate(mock_classification(), "outdoor", T0 + HOP)
+    again = {**mock_classification(), "chunk_id": "mock-horn-002"}
+    second = engine.evaluate(again, "outdoor", T0 + HOP)
     assert first == []
     assert [e["level"] for e in second] == ["high"]
 
@@ -163,6 +165,111 @@ def test_several_labels_in_one_window(engine):
     assert [e["score"] for e in steps[1]] == sorted(
         (e["score"] for e in steps[1]), reverse=True
     )
+
+
+# ------------------------------------------------- escalation in cooldown
+
+
+def test_higher_level_breaks_through_cooldown(engine):
+    # Issue #10: two low windows, then two high windows inside the cooldown.
+    steps = run(engine, [result(f"h{i}", car_horn=s) for i, s in enumerate([0.3, 0.3, 0.99, 0.99])])
+    assert [[e["level"] for e in events] for events in steps] == [[], ["low"], [], ["high"]]
+    assert steps[1][0]["event_id"] != steps[3][0]["event_id"]
+
+
+def test_escalation_needs_a_full_run_at_the_higher_level(engine):
+    # One high window between lows is not enough to escalate.
+    scores = [0.3, 0.3, 0.99, 0.3, 0.3]
+    steps = run(engine, [result(f"h{i}", car_horn=s) for i, s in enumerate(scores)])
+    assert [len(events) for events in steps] == [0, 1, 0, 0, 0]
+
+
+def test_escalation_steps_through_each_level(engine):
+    scores = [0.3, 0.3, 0.5, 0.5, 0.99, 0.99]
+    steps = run(engine, [result(f"h{i}", car_horn=s) for i, s in enumerate(scores)])
+    assert [[e["level"] for e in events] for events in steps] == [
+        [], ["low"], [], ["medium"], [], ["high"]
+    ]
+
+
+def test_same_or_lower_level_stays_suppressed(engine):
+    scores = [0.99, 0.99, 0.99, 0.99, 0.3, 0.3]
+    steps = run(engine, [result(f"h{i}", car_horn=s) for i, s in enumerate(scores)])
+    assert [len(events) for events in steps] == [0, 1, 0, 0, 0, 0]
+
+
+def test_escalation_restarts_cooldown_at_new_level(engine):
+    cooldown = engine.rules.labels["car_horn"].cooldown_seconds
+    scores = [0.3, 0.3, 0.99, 0.99] + [0.99] * 20
+    steps = run(engine, [result(f"h{i}", car_horn=s) for i, s in enumerate(scores)])
+    hits = [i for i, events in enumerate(steps) if events]
+    assert hits[:2] == [1, 3]
+    gap = (hits[2] - hits[1]) * HOP.total_seconds()
+    assert cooldown <= gap < cooldown + HOP.total_seconds()
+
+
+# ------------------------------------------- repeated and out-of-order input
+
+
+def test_repeated_chunk_id_counts_once(engine):
+    frame = result("same", car_horn=0.9)
+    assert engine.evaluate(frame, "general", T0) == []
+    assert engine.evaluate(frame, "general", T0 + HOP) == []
+    events = engine.evaluate(result("next", car_horn=0.9), "general", T0 + HOP * 2)
+    assert len(events) == 1
+
+
+def test_repeated_glass_break_window_alerts_once(engine):
+    frame = result("g", glass_break=0.9)
+    assert len(engine.evaluate(frame, "general", T0)) == 1
+    later = T0 + timedelta(seconds=engine.rules.labels["glass_break"].cooldown_seconds + 1)
+    assert engine.evaluate(frame, "general", later) == []
+
+
+def test_out_of_order_result_is_ignored(engine):
+    run(engine, [result("c0", car_horn=0.9)], start=T0 + HOP)
+    # An older window arrives late: no alert, and the run is untouched.
+    assert engine.evaluate(result("late", car_horn=0.9), "general", T0) == []
+    events = engine.evaluate(result("c1", car_horn=0.9), "general", T0 + HOP * 2)
+    assert len(events) == 1
+
+
+def test_out_of_order_miss_does_not_break_the_run(engine):
+    engine.evaluate(result("c0", car_horn=0.9), "general", T0 + HOP)
+    engine.evaluate(result("late"), "general", T0)
+    assert len(engine.evaluate(result("c1", car_horn=0.9), "general", T0 + HOP * 2)) == 1
+
+
+def test_out_of_order_does_not_reopen_cooldown(engine):
+    steps = run(engine, [result(f"c{i}", car_horn=0.9) for i in range(2)])
+    assert len(steps[1]) == 1
+    assert engine.evaluate(result("old", glass_break=0.9), "general", T0 - HOP) == []
+
+
+def test_same_time_result_after_gap_marker_is_accepted(engine):
+    # D marks a gap with an empty result at the next window's own time.
+    engine.evaluate(result("c0", car_horn=0.9), "general", T0)
+    engine.evaluate(result("gap-1"), "general", T0 + HOP)
+    assert engine.evaluate(result("c1", car_horn=0.9), "general", T0 + HOP) == []
+    assert len(engine.evaluate(result("c2", car_horn=0.9), "general", T0 + HOP * 2)) == 1
+
+
+# ------------------------------------------------------------ audio gaps
+
+
+def test_break_continuity_clears_the_run(engine):
+    engine.evaluate(result("c0", car_horn=0.9), "general", T0)
+    engine.break_continuity()
+    assert engine.evaluate(result("c1", car_horn=0.9), "general", T0 + HOP) == []
+    assert len(engine.evaluate(result("c2", car_horn=0.9), "general", T0 + HOP * 2)) == 1
+
+
+def test_break_continuity_keeps_cooldown(engine):
+    steps = run(engine, [result(f"c{i}", car_horn=0.9) for i in range(2)])
+    assert len(steps[1]) == 1
+    engine.break_continuity()
+    later = run(engine, [result(f"d{i}", car_horn=0.9) for i in range(2)], start=T0 + HOP * 2)
+    assert later == [[], []]
 
 
 # ---------------------------------------------------------- acknowledgement
@@ -273,3 +380,10 @@ def test_fixture_is_not_mutated(engine):
     frame = copy.deepcopy(original)
     engine.evaluate(frame, "general", T0)
     assert frame == original
+
+
+def test_reset_forgets_seen_windows(engine):
+    engine.evaluate(result("c0", car_horn=0.9), "general", T0 + HOP)
+    engine.reset()
+    assert engine.evaluate(result("c0", car_horn=0.9), "general", T0) == []
+    assert len(engine.evaluate(result("c1", car_horn=0.9), "general", T0 + HOP)) == 1

@@ -5,6 +5,12 @@ It applies the thresholds of the current mode, requires a run of consecutive
 hits before alerting (false-alarm guard), suppresses repeats of the same label
 during its cooldown, and records user acknowledgements.
 
+A higher level that holds for a full run may break through the cooldown of a
+lower-level alert. Results are expected in time order: a repeated
+``chunk_id`` or a result older than the newest one already seen is ignored
+without changing any state. ``break_continuity`` clears the runs after an
+audio gap while keeping cooldowns.
+
 Rules are read from ``config/sound_rules.json``. The module-level
 ``evaluate`` and ``acknowledge`` functions use one shared engine, matching
 the interface in ``docs/interfaces.md``. They expect to be called from one
@@ -38,6 +44,7 @@ LEVELS: tuple[AlertLevel, ...] = get_args(AlertLevel)  # ordered low -> high
 MODES: tuple[Mode, ...] = get_args(Mode)
 
 MAX_STORED_EVENTS = 1000
+MAX_SEEN_CHUNKS = 1000
 
 
 @dataclass(frozen=True)
@@ -188,6 +195,18 @@ class _Streak:
     count: int
     last_at: datetime
     mode: Mode
+    # Levels of the most recent windows in this run (at most min_consecutive).
+    levels: list[AlertLevel]
+
+
+@dataclass(frozen=True)
+class _LastAlert:
+    at: datetime
+    level: AlertLevel
+
+
+def _rank(level: AlertLevel) -> int:
+    return LEVELS.index(level)
 
 
 class AlertEngine:
@@ -197,8 +216,10 @@ class AlertEngine:
         self._rules = rules if rules is not None else load_rules()
         self._lock = threading.Lock()
         self._streaks: dict[LabelId, _Streak] = {}
-        self._last_alert_at: dict[LabelId, datetime] = {}
+        self._last_alert: dict[LabelId, _LastAlert] = {}
         self._events: OrderedDict[str, AlertEvent] = OrderedDict()
+        self._seen_chunks: OrderedDict[str, None] = OrderedDict()
+        self._latest_at: datetime | None = None
 
     @property
     def rules(self) -> Rules:
@@ -216,6 +237,12 @@ class AlertEngine:
 
         new_events: list[AlertEvent] = []
         with self._lock:
+            if chunk_id in self._seen_chunks:
+                return []  # the same window again: count it only once
+            if self._latest_at is not None and now < self._latest_at:
+                return []  # out of order: keep the newer state as it is
+            self._remember_chunk(chunk_id)
+            self._latest_at = now
             for label in LABELS:
                 score = scores.get(label)
                 level = None if score is None else self._rules.level_for(mode, label, score)
@@ -223,10 +250,15 @@ class AlertEngine:
                     # A window without a hit breaks the run of consecutive hits.
                     self._streaks.pop(label, None)
                     continue
-                if not self._extend_streak(label, mode, now):
+                streak = self._extend_streak(label, mode, now, level)
+                if streak.count < self._rules.labels[label].min_consecutive:
                     continue
                 if self._in_cooldown(label, now):
-                    continue
+                    # Only a higher level held for a whole run breaks through.
+                    sustained = min(streak.levels, key=_rank)
+                    if _rank(sustained) <= _rank(self._last_alert[label].level):
+                        continue
+                    level = sustained
                 event: AlertEvent = {
                     "event_id": uuid.uuid4().hex,
                     "chunk_id": chunk_id,
@@ -238,7 +270,7 @@ class AlertEngine:
                     "status": "active",
                     "acknowledged_at": None,
                 }
-                self._last_alert_at[label] = now
+                self._last_alert[label] = _LastAlert(at=now, level=level)
                 self._store(event)
                 new_events.append(dict(event))  # type: ignore[arg-type]
 
@@ -257,17 +289,29 @@ class AlertEngine:
                 event["acknowledged_at"] = when
             return dict(event)  # type: ignore[return-value]
 
-    def reset(self) -> None:
-        """Forget streaks, cooldowns and stored events."""
+    def break_continuity(self) -> None:
+        """Clear the runs of consecutive hits after an audio gap.
+
+        Cooldowns, stored events and the record of seen windows are kept.
+        """
         with self._lock:
             self._streaks.clear()
-            self._last_alert_at.clear()
+
+    def reset(self) -> None:
+        """Forget streaks, cooldowns, stored events and seen windows."""
+        with self._lock:
+            self._streaks.clear()
+            self._last_alert.clear()
             self._events.clear()
+            self._seen_chunks.clear()
+            self._latest_at = None
 
     # -- helpers (call with the lock held)
 
-    def _extend_streak(self, label: LabelId, mode: Mode, now: datetime) -> bool:
-        """Count this hit and report whether the run is long enough."""
+    def _extend_streak(
+        self, label: LabelId, mode: Mode, now: datetime, level: AlertLevel
+    ) -> _Streak:
+        """Count this hit and return the updated run."""
         streak = self._streaks.get(label)
         gap = None if streak is None else (now - streak.last_at).total_seconds()
         contiguous = (
@@ -279,17 +323,24 @@ class AlertEngine:
         if contiguous:
             streak.count += 1
             streak.last_at = now
+            streak.levels.append(level)
+            del streak.levels[: -self._rules.labels[label].min_consecutive]
         else:
-            streak = _Streak(count=1, last_at=now, mode=mode)
+            streak = _Streak(count=1, last_at=now, mode=mode, levels=[level])
             self._streaks[label] = streak
-        return streak.count >= self._rules.labels[label].min_consecutive
+        return streak
 
     def _in_cooldown(self, label: LabelId, now: datetime) -> bool:
-        last = self._last_alert_at.get(label)
+        last = self._last_alert.get(label)
         if last is None:
             return False
-        elapsed = (now - last).total_seconds()
-        return elapsed < self._rules.labels[label].cooldown_seconds
+        elapsed = (now - last.at).total_seconds()
+        return 0 <= elapsed < self._rules.labels[label].cooldown_seconds
+
+    def _remember_chunk(self, chunk_id: str) -> None:
+        self._seen_chunks[chunk_id] = None
+        while len(self._seen_chunks) > MAX_SEEN_CHUNKS:
+            self._seen_chunks.popitem(last=False)
 
     def _store(self, event: AlertEvent) -> None:
         self._events[event["event_id"]] = event
