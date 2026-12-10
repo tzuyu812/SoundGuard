@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -145,3 +146,66 @@ def test_summarize_latency():
     for bad in ([], [-1.0], [float("nan")]):
         with pytest.raises(ValueError):
             analytics.summarize_latency(bad)
+
+
+# ---------- 輸入驗證 ----------
+def _bad_results():
+    ok = {"label_id": "car_horn", "score": 0.9}
+    return [
+        {"chunk_id": "c", "predictions": [{"label_id": "dog_bark", "score": 0.9}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "none", "score": 0.9}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": 1.5}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": -0.1}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": float("nan")}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": float("inf")}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": True}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": "0.9"}]},
+        {"chunk_id": "c", "predictions": [{"label_id": "car_horn"}]},
+        {"chunk_id": "c", "predictions": [{"score": 0.9}]},
+        {"chunk_id": "c", "predictions": ["car_horn"]},
+        {"chunk_id": "c", "predictions": [ok, {"label_id": "x", "score": 0.1}]},
+        {"chunk_id": "c", "predictions": None},
+        {"chunk_id": "c"},
+        None,
+        "car_horn",
+    ]
+
+
+@pytest.mark.parametrize("bad", _bad_results())
+def test_top_label_rejects_invalid_results(bad):
+    with pytest.raises(ValueError):
+        analytics.top_label(bad)
+
+
+@pytest.mark.parametrize("threshold", [-0.1, 1.1, float("nan"), True, "0.5", None])
+def test_top_label_rejects_invalid_threshold(threshold):
+    with pytest.raises(ValueError):
+        analytics.top_label(mock_classification(), threshold=threshold)
+
+
+def test_top_label_accepts_boundary_scores_and_integers():
+    assert analytics.top_label(result(car_horn=1.0), threshold=1.0) == "car_horn"
+    assert analytics.top_label(result(car_horn=0.0), threshold=0.0) == "car_horn"
+    one = {"chunk_id": "c", "predictions": [{"label_id": "smoke_alarm", "score": 1}]}
+    assert analytics.top_label(one) == "smoke_alarm"
+
+
+def test_evaluate_results_rejects_invalid_result():
+    bad = {"chunk_id": "c", "predictions": [{"label_id": "car_horn", "score": 2.0}]}
+    with pytest.raises(ValueError):
+        analytics.evaluate_results([("car_horn", bad)])
+
+
+def test_summarize_latency_requires_one_dimensional_input():
+    for bad in ([[0.1, 0.2], [0.3, 0.4]], 0.5, "0.5", [0.1, [0.2]], [0.1, "x"], None):
+        with pytest.raises(ValueError):
+            analytics.summarize_latency(bad)
+
+
+def test_summarize_latency_accepts_common_sequences():
+    expected = analytics.summarize_latency([0.5, 1.0])
+    assert analytics.summarize_latency((0.5, 1.0)) == expected
+    assert analytics.summarize_latency(np.array([0.5, 1.0])) == expected
+    assert analytics.summarize_latency(x for x in (0.5, 1.0)) == expected
+    with pytest.raises(ValueError):
+        analytics.summarize_latency(np.array([[0.5, 1.0]]))

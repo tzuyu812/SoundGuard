@@ -3,6 +3,7 @@
 - 只存事件中繼資料，不存原始錄音。
 - 時間以 UTC 字串（如 2026-12-10T12:00:01.000000Z）儲存，讀回為帶時區 datetime。
 - 同一 event_id 不重複寫入；已確認的事件保留第一次確認時間，且不會退回 active。
+- 確認時間（acknowledged_at）不可早於偵測時間（detected_at）。
 """
 
 from __future__ import annotations
@@ -114,18 +115,24 @@ def _event_to_row(event: AlertEvent) -> dict[str, Any]:
     if status == "active" and acknowledged_at is not None:
         raise ValueError("an active event must not have acknowledged_at")
 
+    detected_text = format_time(event["detected_at"])
+    acknowledged_text = (
+        None if acknowledged_at is None else format_time(acknowledged_at)
+    )
+    # 固定長度 UTC 字串可直接比較先後
+    if acknowledged_text is not None and acknowledged_text < detected_text:
+        raise ValueError("acknowledged_at must not be earlier than detected_at")
+
     return {
         "event_id": _require_text(event, "event_id"),
         "chunk_id": _require_text(event, "chunk_id"),
-        "detected_at": format_time(event["detected_at"]),
+        "detected_at": detected_text,
         "label_id": _require_choice(event, "label_id", _LABELS),
         "score": score,
         "level": _require_choice(event, "level", _LEVELS),
         "mode": _require_choice(event, "mode", _MODES),
         "status": status,
-        "acknowledged_at": (
-            None if acknowledged_at is None else format_time(acknowledged_at)
-        ),
+        "acknowledged_at": acknowledged_text,
     }
 
 
@@ -173,16 +180,19 @@ def _connection(db_path: str | Path | None) -> Iterator[sqlite3.Connection]:
 
 @contextmanager
 def _transaction(db_path: str | Path | None) -> Iterator[sqlite3.Connection]:
-    """交易：成功就 COMMIT，失敗就 ROLLBACK。"""
+    """交易：成功就 COMMIT；內容、SQL 或 COMMIT 任一步失敗都會 ROLLBACK。"""
     with _connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        else:
             conn.execute("COMMIT")
+        except BaseException:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass  # 回滾失敗時關閉連線也會放棄未提交的變更，仍拋出原本的錯誤
+            raise
 
 
 # ---------- 對外介面 ----------
@@ -196,12 +206,13 @@ def save_event(event: AlertEvent, db_path: str | Path | None = None) -> None:
     """儲存事件。
 
     新的 event_id 直接寫入；已存在的不會重複，只有 active 收到
-    acknowledged 版本時才升級，其餘情況保持原狀。
+    acknowledged 版本時才升級（確認時間不可早於已存的偵測時間），其餘情況保持原狀。
     """
     row = _event_to_row(event)
     with _transaction(db_path) as conn:
         existing = conn.execute(
-            "SELECT status FROM events WHERE event_id = ?", (row["event_id"],)
+            "SELECT status, detected_at FROM events WHERE event_id = ?",
+            (row["event_id"],),
         ).fetchone()
         if existing is None:
             conn.execute(
@@ -212,6 +223,8 @@ def save_event(event: AlertEvent, db_path: str | Path | None = None) -> None:
                 row,
             )
         elif existing["status"] == "active" and row["status"] == "acknowledged":
+            if row["acknowledged_at"] < existing["detected_at"]:
+                raise ValueError("acknowledged_at must not be earlier than detected_at")
             conn.execute(
                 "UPDATE events SET status = 'acknowledged', acknowledged_at = ?"
                 " WHERE event_id = ?",
@@ -222,7 +235,10 @@ def save_event(event: AlertEvent, db_path: str | Path | None = None) -> None:
 def acknowledge_event(
     event_id: str, at: datetime, db_path: str | Path | None = None
 ) -> AlertEvent | None:
-    """確認事件並回傳；event_id 不存在回傳 None，重複確認沿用第一次時間。"""
+    """確認事件並回傳；event_id 不存在回傳 None，重複確認沿用第一次時間。
+
+    確認時間早於偵測時間會拋出 ValueError，事件維持原狀。
+    """
     at_text = format_time(at)
     with _transaction(db_path) as conn:
         row = conn.execute(
@@ -230,6 +246,8 @@ def acknowledge_event(
         ).fetchone()
         if row is None:
             return None
+        if at_text < row["detected_at"]:
+            raise ValueError("acknowledged_at must not be earlier than detected_at")
         if row["status"] == "active":
             conn.execute(
                 "UPDATE events SET status = 'acknowledged', acknowledged_at = ?"
@@ -261,5 +279,15 @@ def list_events(
         rows = conn.execute(
             "SELECT * FROM events ORDER BY detected_at DESC, event_id DESC LIMIT ?",
             (limit,),
+        ).fetchall()
+    return [_row_to_event(row) for row in rows]
+
+
+def list_unacknowledged(db_path: str | Path | None = None) -> list[AlertEvent]:
+    """回傳所有未確認（active）的事件，由新到舊，不受 100 筆限制。"""
+    with _connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM events WHERE status = 'active'"
+            " ORDER BY detected_at DESC, event_id DESC"
         ).fetchall()
     return [_row_to_event(row) for row in rows]

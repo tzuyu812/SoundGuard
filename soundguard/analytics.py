@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Sequence
 from datetime import timedelta, timezone
 from typing import Any, get_args
@@ -94,13 +95,35 @@ def events_to_dataframe(events: list[AlertEvent]) -> pd.DataFrame:
 
 
 # ---------- 模型評估 ----------
+def _check_score(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    value = float(value)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be a finite number between 0 and 1")
+    return value
+
+
 def top_label(result: ClassificationResult, threshold: float = 0.5) -> str:
-    """回傳分數達門檻的最高分類別；沒有達標則回傳 "none"。"""
-    if not 0.0 <= threshold <= 1.0:
-        raise ValueError("threshold must be between 0 and 1")
+    """回傳分數達門檻的最高分類別；沒有達標則回傳 "none"。
+
+    預測的類別必須是專案類別、分數必須在 0～1，否則拋出 ValueError。
+    """
+    threshold = _check_score(threshold, "threshold")
+    if not isinstance(result, dict) or not isinstance(
+        result.get("predictions"), (list, tuple)
+    ):
+        raise ValueError("result must be a dict with a predictions list")
+
     best_label, best_score = NO_SOUND, -1.0
     for prediction in result["predictions"]:
-        score = prediction["score"]
+        if not isinstance(prediction, dict) or not {"label_id", "score"} <= set(
+            prediction
+        ):
+            raise ValueError("each prediction needs label_id and score")
+        if prediction["label_id"] not in LABELS:
+            raise ValueError(f"unknown prediction label: {prediction['label_id']!r}")
+        score = _check_score(prediction["score"], "prediction score")
         if score >= threshold and score > best_score:
             best_label, best_score = prediction["label_id"], score
     return best_label
@@ -169,7 +192,14 @@ def evaluate_results(
 
 def summarize_latency(seconds: Sequence[float]) -> dict[str, float]:
     """統計延遲（收音到畫面警示，單位秒）：筆數、平均、中位數、P95、最大值。"""
-    values = np.asarray(list(seconds), dtype=float)
+    try:
+        values = np.asarray(
+            seconds if isinstance(seconds, np.ndarray) else list(seconds), dtype=float
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("latency values must be a one-dimensional sequence of numbers") from exc
+    if values.ndim != 1:
+        raise ValueError("latency values must be a one-dimensional sequence")
     if values.size == 0:
         raise ValueError("at least one latency value is required")
     if not np.all(np.isfinite(values)) or np.any(values < 0):

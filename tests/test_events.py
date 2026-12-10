@@ -142,6 +142,7 @@ def test_get_event_unknown_returns_none(db):
         {"detected_at": "2026-12-10"},
         {"status": "acknowledged"},
         {"acknowledged_at": T0},
+        {"status": "acknowledged", "acknowledged_at": T0},  # 早於 detected_at
     ],
 )
 def test_invalid_event_is_rejected_and_not_stored(db, changes):
@@ -190,3 +191,147 @@ def test_failed_transaction_rolls_back(db, monkeypatch):
         events.save_event(make_event(2), db)
     monkeypatch.setattr(events, "_event_to_row", real)
     assert [e["event_id"] for e in events.list_events(db_path=db)] == ["event-001"]
+
+
+# ---------- list_unacknowledged ----------
+def test_list_unacknowledged_returns_all_active_without_limit(db):
+    for n in range(1, 121):
+        events.save_event(make_event(n), db)
+    ack = make_event(121, status="acknowledged", acknowledged_at=T0 + timedelta(seconds=500))
+    events.save_event(ack, db)
+    events.acknowledge_event("event-001", T0 + timedelta(seconds=600), db)
+
+    active = events.list_unacknowledged(db_path=db)
+    assert len(active) == 119
+    assert all(e["status"] == "active" for e in active)
+    assert active[0]["event_id"] == "event-120"
+    assert active[-1]["event_id"] == "event-002"
+    assert len(events.list_events(db_path=db)) == 100
+
+
+def test_list_unacknowledged_empty(db):
+    assert events.list_unacknowledged(db_path=db) == []
+    events.save_event(
+        make_event(1, status="acknowledged", acknowledged_at=T0 + timedelta(seconds=5)), db
+    )
+    assert events.list_unacknowledged(db_path=db) == []
+
+
+# ---------- 確認時間驗證 ----------
+def test_acknowledged_at_equal_to_detected_at_is_allowed(db):
+    event = make_event(1, status="acknowledged", acknowledged_at=T0 + timedelta(seconds=1))
+    events.save_event(event, db)
+    assert events.get_event("event-001", db) == event
+
+
+def test_acknowledge_before_detected_at_is_rejected(db):
+    events.save_event(make_event(1), db)
+    with pytest.raises(ValueError):
+        events.acknowledge_event("event-001", T0, db)
+    stored = events.get_event("event-001", db)
+    assert stored["status"] == "active"
+    assert stored["acknowledged_at"] is None
+
+
+def test_acknowledge_at_detected_at_is_allowed(db):
+    event = make_event(1)
+    events.save_event(event, db)
+    updated = events.acknowledge_event("event-001", event["detected_at"], db)
+    assert updated["acknowledged_at"] == event["detected_at"]
+
+
+def test_acknowledge_requires_aware_time(db):
+    events.save_event(make_event(1), db)
+    with pytest.raises(ValueError):
+        events.acknowledge_event("event-001", datetime(2026, 12, 10, 13), db)
+
+
+def test_ack_copy_earlier_than_stored_detected_at_is_rejected(db):
+    events.save_event(make_event(10), db)  # detected_at = T0 + 10s
+    copy = make_event(
+        10,
+        detected_at=T0 + timedelta(seconds=1),
+        status="acknowledged",
+        acknowledged_at=T0 + timedelta(seconds=5),
+    )
+    with pytest.raises(ValueError):
+        events.save_event(copy, db)
+    stored = events.get_event("event-010", db)
+    assert stored["status"] == "active"
+    assert stored["acknowledged_at"] is None
+
+
+def test_first_acknowledged_time_kept_after_reack(db):
+    events.save_event(make_event(1), db)
+    first = T0 + timedelta(seconds=20)
+    events.acknowledge_event("event-001", first, db)
+    events.acknowledge_event("event-001", first + timedelta(minutes=1), db)
+    events.save_event(make_event(1), db)
+    assert events.get_event("event-001", db)["acknowledged_at"] == first
+
+
+# ---------- 交易回滾 ----------
+def _count(db):
+    with sqlite3.connect(db) as conn:
+        return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+
+def _insert_sql(event_id):
+    return (
+        "INSERT INTO events VALUES "
+        f"('{event_id}', 'c', '2026-12-10T12:00:01.000000Z', 'car_horn', 0.9,"
+        " 'high', 'outdoor', 'active', NULL)"
+    )
+
+
+def test_sql_failure_rolls_back_whole_transaction(db):
+    with pytest.raises(sqlite3.IntegrityError):
+        with events._transaction(db) as conn:
+            conn.execute(_insert_sql("a"))
+            conn.execute(_insert_sql("a"))  # 主鍵重複，SQL 失敗
+    assert _count(db) == 0
+
+
+def test_error_inside_transaction_rolls_back(db):
+    with pytest.raises(RuntimeError):
+        with events._transaction(db) as conn:
+            conn.execute(_insert_sql("a"))
+            raise RuntimeError("boom")
+    assert _count(db) == 0
+
+
+class _CommitFails:
+    """包裝連線，COMMIT 時拋出錯誤，並記錄是否執行過 ROLLBACK。"""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.rolled_back = False
+
+    def execute(self, sql, *args):
+        if sql.strip().upper() == "COMMIT":
+            raise sqlite3.OperationalError("disk I/O error")
+        if sql.strip().upper() == "ROLLBACK":
+            self.rolled_back = True
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_commit_failure_rolls_back(db, monkeypatch):
+    wrappers = []
+    real_open = events._open
+
+    def fake_open(path):
+        wrapper = _CommitFails(real_open(path))
+        wrappers.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(events, "_open", fake_open)
+    with pytest.raises(sqlite3.OperationalError):
+        events.save_event(make_event(1), db)
+    assert wrappers[0].rolled_back
+    monkeypatch.undo()
+    assert _count(db) == 0
+    events.save_event(make_event(2), db)  # 資料庫仍可正常使用
+    assert _count(db) == 1
