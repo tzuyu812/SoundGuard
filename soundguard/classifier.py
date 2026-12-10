@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +24,7 @@ from soundguard.contracts import (
 )
 
 DEFAULT_YAMNET_HANDLE = "https://tfhub.dev/google/yamnet/1"
+YAMNET_NUM_CLASSES = 521
 
 # 專案類別 -> (起始索引, AudioSet MID) 映射表（依 docs/interfaces.md）
 TARGET_MAPPINGS: dict[LabelId, tuple[int, str]] = {
@@ -45,6 +47,7 @@ class ClassifierConfig:
     local_saved_model_dir: Path | None = None
     class_map_csv_path: Path | None = None
     min_score: float = 0.0
+    expected_num_classes: int = YAMNET_NUM_CLASSES
     target_mappings: dict[LabelId, tuple[int, str]] = field(
         default_factory=lambda: dict(TARGET_MAPPINGS)
     )
@@ -70,15 +73,13 @@ def _parse_class_map_csv(csv_path: Path) -> list[ClassMapEntry]:
     return entries
 
 
-def _clamp_finite_score(value: float) -> float:
-    """確保分數為 [0.0, 1.0] 之間的有限 Python float。"""
+def _validate_score(value: float) -> float:
+    """驗證分數為 [0.0, 1.0] 之間的有限數值，異常時拋出 ValueError。"""
+    if isinstance(value, bool):
+        raise ValueError("模型輸出分數不可為布林值。")
     val = float(value)
-    if not math.isfinite(val):
-        return 0.0
-    if val < 0.0:
-        return 0.0
-    if val > 1.0:
-        return 1.0
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        raise ValueError(f"模型輸出分數超出合法範圍 [0.0, 1.0]：{val!r}。")
     return val
 
 
@@ -92,6 +93,7 @@ class SoundClassifier:
     ) -> None:
         self.config = config or ClassifierConfig()
         self._model_loader = model_loader or self._default_loader
+        self._load_lock = threading.RLock()
         self._model: Any = None
         self._entries: list[ClassMapEntry] = []
         self._resolved_indices: dict[LabelId, list[int]] = {}
@@ -105,15 +107,23 @@ class SoundClassifier:
         return hub.load(source)
 
     def _resolve_model_source(self) -> str:
-        """決定模型來源（本機 SavedModel > 環境變數指定 > 預設 TF Hub）。"""
+        """決定模型來源；若明確指定本機路徑但不存在則直接報錯。"""
         if self.config.local_saved_model_dir is not None:
             local_dir = Path(self.config.local_saved_model_dir)
-            if local_dir.exists():
-                return str(local_dir)
+            if not local_dir.exists() or not local_dir.is_dir():
+                raise FileNotFoundError(
+                    f"指定的本機模型目錄不存在或不是資料夾：{local_dir}"
+                )
+            return str(local_dir)
 
         env_model_dir = os.environ.get("SOUNDGUARD_YAMNET_MODEL_DIR", "").strip()
-        if env_model_dir and Path(env_model_dir).exists():
-            return env_model_dir
+        if env_model_dir:
+            env_path = Path(env_model_dir)
+            if not env_path.exists() or not env_path.is_dir():
+                raise FileNotFoundError(
+                    f"環境變數 SOUNDGUARD_YAMNET_MODEL_DIR 指定的目錄不存在：{env_path}"
+                )
+            return str(env_path)
 
         return str(self.config.model_handle_or_path)
 
@@ -121,8 +131,9 @@ class SoundClassifier:
         """從載入的模型呼叫 class_map_path()（或指定的 CSV）取得類別表。"""
         if self.config.class_map_csv_path is not None:
             csv_path = Path(self.config.class_map_csv_path)
-            if csv_path.exists():
-                return _parse_class_map_csv(csv_path)
+            if not csv_path.exists():
+                raise FileNotFoundError(f"指定的類別表 CSV 不存在：{csv_path}")
+            return _parse_class_map_csv(csv_path)
 
         if hasattr(model, "class_map_path") and callable(model.class_map_path):
             raw_path = model.class_map_path()
@@ -144,8 +155,13 @@ class SoundClassifier:
 
         raise FileNotFoundError("無法取得 YAMNet 類別表（class_map_path 不存在或無效）。")
 
-    def _build_index_lookup(self, entries: list[ClassMapEntry]) -> dict[LabelId, list[int]]:
-        """依起始索引與 MID 核對並建立各專案類別對應的索引清單。"""
+    def _build_and_verify_index_lookup(
+        self, entries: list[ClassMapEntry]
+    ) -> dict[LabelId, list[int]]:
+        """依起始索引與 MID 嚴格核對必要類別；缺少或映射為空時拋出例外。"""
+        if not entries:
+            raise ValueError("YAMNet 類別表為空，無法建立類別映射。")
+
         by_index: dict[int, ClassMapEntry] = {entry.index: entry for entry in entries}
         lookup: dict[LabelId, list[int]] = {}
 
@@ -160,87 +176,162 @@ class SoundClassifier:
                 if entry.mid == expected_mid and entry.index not in matched_indices:
                     matched_indices.append(entry.index)
 
+            if not matched_indices:
+                actual_at_idx = by_index.get(expected_idx)
+                actual_desc = (
+                    f"索引 {expected_idx} 的 MID 為 {actual_at_idx.mid!r}"
+                    if actual_at_idx is not None
+                    else f"索引 {expected_idx} 不存在"
+                )
+                raise ValueError(
+                    f"目標類別 {label_id!r}（預期索引 {expected_idx}、MID {expected_mid!r}）"
+                    f"映射失敗：{actual_desc}且全表找不到符合的 MID。"
+                )
+
             lookup[label_id] = matched_indices
 
         return lookup
 
     def load_model(self) -> None:
-        """載入 YAMNet 模型與類別表（若已載入則不重複載入）。"""
-        if self._model is not None and self._resolved_indices:
-            return
+        """執行緒安全地載入 YAMNet 模型與類別表；失敗時不保留半成品狀態。"""
+        with self._load_lock:
+            if self._model is not None and self._resolved_indices:
+                return
 
-        source = self._resolve_model_source()
-        model = self._model_loader(source)
-        entries = self._load_entries_from_model(model)
+            try:
+                source = self._resolve_model_source()
+                model = self._model_loader(source)
+                if model is None or not callable(model):
+                    raise RuntimeError("載入的模型無效或不可呼叫。")
+                entries = self._load_entries_from_model(model)
+                resolved = self._build_and_verify_index_lookup(entries)
+            except Exception:
+                self._model = None
+                self._entries = []
+                self._resolved_indices = {}
+                raise
 
-        self._model = model
-        self._entries = entries
-        self._resolved_indices = self._build_index_lookup(entries)
+            self._model = model
+            self._entries = entries
+            self._resolved_indices = resolved
 
     def _prepare_waveform(self, chunk: AudioChunk) -> tf.Tensor:
-        """驗證並將 AudioChunk.samples 轉為 YAMNet 預期的 1D float32 張量。"""
+        """驗證並將 AudioChunk 轉為 YAMNet 預期的 1D float32 張量。"""
+        chunk_id = chunk.get("chunk_id")
+        if not isinstance(chunk_id, str) or not chunk_id.strip():
+            raise ValueError("chunk_id 必須為非空字串。")
+
         if chunk["sample_rate_hz"] != SAMPLE_RATE_HZ:
             raise ValueError(
                 f"不支援的取樣率 {chunk['sample_rate_hz']}，預期為 {SAMPLE_RATE_HZ}。"
             )
 
-        samples = np.asarray(chunk["samples"], dtype=np.float32)
-        if samples.ndim != 1:
-            raise ValueError(f"samples 必須為一維陣列，目前維度為 {samples.ndim}。")
-
-        if samples.shape[0] != WINDOW_SAMPLES:
+        raw_samples = chunk["samples"]
+        samples_arr = np.asarray(raw_samples)
+        if samples_arr.dtype != np.float32:
             raise ValueError(
-                f"samples 長度必須為 {WINDOW_SAMPLES}，目前為 {samples.shape[0]}。"
+                f"samples 必須為 float32 型別，目前為 {samples_arr.dtype}。"
             )
 
-        if not np.all(np.isfinite(samples)):
+        if samples_arr.ndim != 1:
+            raise ValueError(
+                f"samples 必須為一維陣列，目前維度為 {samples_arr.ndim}。"
+            )
+
+        if samples_arr.shape[0] != WINDOW_SAMPLES:
+            raise ValueError(
+                f"samples 長度必須為 {WINDOW_SAMPLES}，目前為 {samples_arr.shape[0]}。"
+            )
+
+        if not np.all(np.isfinite(samples_arr)):
             raise ValueError("samples 包含非有限數值（NaN 或 Inf）。")
 
-        return tf.convert_to_tensor(samples, dtype=tf.float32)
+        if np.any(samples_arr < -1.0) or np.any(samples_arr > 1.0):
+            raise ValueError("samples 數值超出合法範圍 [-1.0, 1.0]。")
 
-    def _aggregate_frame_scores(self, raw_scores: Any) -> np.ndarray:
-        """將 YAMNet 輸出的 (frames, num_classes) 分數彙整為單一類別向量。"""
-        scores_np = np.asarray(raw_scores, dtype=np.float32)
-        if scores_np.ndim == 0:
-            return np.zeros((0,), dtype=np.float32)
-        if scores_np.ndim == 1:
-            return scores_np
-        if scores_np.shape[0] == 0:
-            return np.zeros((scores_np.shape[1],), dtype=np.float32)
-        return np.max(scores_np, axis=0)
+        return tf.convert_to_tensor(samples_arr, dtype=tf.float32)
 
-    def classify(self, chunk: AudioChunk) -> ClassificationResult:
-        """對單一 AudioChunk 執行推論並回傳符合 ClassificationResult 的結果。"""
-        if self._model is None or not self._resolved_indices:
-            self.load_model()
-
-        waveform = self._prepare_waveform(chunk)
-        outputs = self._model(waveform)
-
+    def _extract_and_validate_scores(self, outputs: Any) -> np.ndarray:
+        """擷取並嚴格驗證 YAMNet 輸出的 (frames, num_classes) 分數矩陣。"""
         if isinstance(outputs, (tuple, list)):
+            if not outputs:
+                raise ValueError("模型輸出為空序列，缺少分數矩陣。")
             raw_scores = outputs[0]
+        elif isinstance(outputs, dict):
+            if "scores" not in outputs:
+                raise ValueError("模型輸出字典缺少 'scores' 欄位。")
+            raw_scores = outputs["scores"]
         else:
             raw_scores = outputs
 
         if hasattr(raw_scores, "numpy"):
             raw_scores = raw_scores.numpy()
 
-        aggregated = self._aggregate_frame_scores(raw_scores)
+        scores_arr = np.asarray(raw_scores)
+        if scores_arr.ndim != 2:
+            raise ValueError(
+                f"模型輸出分數必須為二維矩陣 (frames, classes)，目前維度為 {scores_arr.ndim}。"
+            )
+
+        num_frames, num_classes = scores_arr.shape
+        if num_frames <= 0 or num_classes <= 0:
+            raise ValueError(
+                f"模型輸出分數維度不可為空，目前形狀為 {scores_arr.shape}。"
+            )
+
+        expected_classes = self.config.expected_num_classes
+        if expected_classes > 0 and num_classes != expected_classes:
+            raise ValueError(
+                f"模型輸出類別數為 {num_classes}，與預期的 {expected_classes} 不符。"
+            )
+
+        if not np.issubdtype(scores_arr.dtype, np.number) or scores_arr.dtype == np.bool_:
+            raise ValueError(f"模型輸出分數型別無效：{scores_arr.dtype}。")
+
+        if not np.all(np.isfinite(scores_arr)):
+            raise ValueError("模型輸出分數包含 NaN 或 Inf。")
+
+        if np.any(scores_arr < 0.0) or np.any(scores_arr > 1.0):
+            raise ValueError("模型輸出分數超出合法範圍 [0.0, 1.0]。")
+
+        return scores_arr.astype(np.float64, copy=False)
+
+    def _aggregate_frame_scores(self, scores_2d: np.ndarray) -> np.ndarray:
+        """將已驗證的 (frames, num_classes) 分數彙整為單一類別向量。"""
+        return np.max(scores_2d, axis=0)
+
+    def classify(self, chunk: AudioChunk) -> ClassificationResult:
+        """對單一 AudioChunk 執行推論並回傳符合 ClassificationResult 的結果。"""
+        waveform = self._prepare_waveform(chunk)
+
+        if self._model is None or not self._resolved_indices:
+            self.load_model()
+
+        with self._load_lock:
+            model = self._model
+            resolved_indices = dict(self._resolved_indices)
+
+        outputs = model(waveform)
+        scores_2d = self._extract_and_validate_scores(outputs)
+        aggregated = self._aggregate_frame_scores(scores_2d)
 
         predictions: list[Prediction] = []
-        for label_id, indices in self._resolved_indices.items():
-            best_score = 0.0
+        for label_id, indices in resolved_indices.items():
+            best_score: float | None = None
             for idx in indices:
-                if 0 <= idx < aggregated.shape[0]:
-                    candidate = _clamp_finite_score(float(aggregated[idx]))
-                    if candidate > best_score:
-                        best_score = candidate
+                if idx < 0 or idx >= aggregated.shape[0]:
+                    raise ValueError(
+                        f"類別 {label_id!r} 映射索引 {idx} 超出模型輸出類別數 {aggregated.shape[0]}。"
+                    )
+                score_val = _validate_score(float(aggregated[idx]))
+                if best_score is None or score_val > best_score:
+                    best_score = score_val
 
-            if best_score > self.config.min_score:
+            if best_score is not None and best_score > self.config.min_score:
                 predictions.append(
                     Prediction(
                         label_id=label_id,
-                        score=_clamp_finite_score(best_score),
+                        score=best_score,
                     )
                 )
 
@@ -253,12 +344,15 @@ class SoundClassifier:
 
 
 _default_classifier: SoundClassifier | None = None
+_default_classifier_lock = threading.Lock()
 
 
 def _get_default_classifier() -> SoundClassifier:
     global _default_classifier
     if _default_classifier is None:
-        _default_classifier = SoundClassifier()
+        with _default_classifier_lock:
+            if _default_classifier is None:
+                _default_classifier = SoundClassifier()
     return _default_classifier
 
 
