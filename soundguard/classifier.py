@@ -26,7 +26,7 @@ from soundguard.contracts import (
 DEFAULT_YAMNET_HANDLE = "https://tfhub.dev/google/yamnet/1"
 YAMNET_NUM_CLASSES = 521
 
-# 專案類別 -> (起始索引, AudioSet MID) 映射表（依 docs/interfaces.md）
+# 專案類別 -> (預期索引, AudioSet MID) 映射表（依 docs/interfaces.md）
 TARGET_MAPPINGS: dict[LabelId, tuple[int, str]] = {
     "car_horn": (302, "/m/0912c9"),
     "smoke_alarm": (393, "/m/01y3hg"),
@@ -127,70 +127,87 @@ class SoundClassifier:
 
         return str(self.config.model_handle_or_path)
 
-    def _load_entries_from_model(self, model: Any) -> list[ClassMapEntry]:
-        """從載入的模型呼叫 class_map_path()（或指定的 CSV）取得類別表。"""
-        if self.config.class_map_csv_path is not None:
-            csv_path = Path(self.config.class_map_csv_path)
-            if not csv_path.exists():
-                raise FileNotFoundError(f"指定的類別表 CSV 不存在：{csv_path}")
-            return _parse_class_map_csv(csv_path)
+    def _extract_model_class_map_path(self, model: Any) -> Path:
+        """從模型呼叫 class_map_path() 取得內附類別表路徑。"""
+        if not hasattr(model, "class_map_path") or not callable(model.class_map_path):
+            raise FileNotFoundError("模型缺少可呼叫的 class_map_path() 方法。")
 
-        if hasattr(model, "class_map_path") and callable(model.class_map_path):
-            raw_path = model.class_map_path()
-            if hasattr(raw_path, "numpy"):
-                raw_val = raw_path.numpy()
-                path_str = (
-                    raw_val.decode("utf-8")
-                    if isinstance(raw_val, (bytes, bytearray))
-                    else str(raw_val)
-                )
-            elif isinstance(raw_path, (bytes, bytearray)):
-                path_str = raw_path.decode("utf-8")
-            else:
-                path_str = str(raw_path)
+        raw_path = model.class_map_path()
+        if hasattr(raw_path, "numpy"):
+            raw_val = raw_path.numpy()
+            path_str = (
+                raw_val.decode("utf-8")
+                if isinstance(raw_val, (bytes, bytearray))
+                else str(raw_val)
+            )
+        elif isinstance(raw_path, (bytes, bytearray)):
+            path_str = raw_path.decode("utf-8")
+        else:
+            path_str = str(raw_path)
 
-            csv_path = Path(path_str)
-            if csv_path.exists():
-                return _parse_class_map_csv(csv_path)
+        csv_path = Path(path_str.strip())
+        if not path_str.strip() or not csv_path.exists() or not csv_path.is_file():
+            raise FileNotFoundError(f"模型內附類別表檔案不存在：{csv_path}")
 
-        raise FileNotFoundError("無法取得 YAMNet 類別表（class_map_path 不存在或無效）。")
+        return csv_path
 
     def _build_and_verify_index_lookup(
-        self, entries: list[ClassMapEntry]
+        self, entries: list[ClassMapEntry], *, source_label: str
     ) -> dict[LabelId, list[int]]:
-        """依起始索引與 MID 嚴格核對必要類別；缺少或映射為空時拋出例外。"""
+        """嚴格核對每個必要類別的預期索引與 MID 是否精確配對。"""
         if not entries:
-            raise ValueError("YAMNet 類別表為空，無法建立類別映射。")
+            raise ValueError(f"{source_label} 類別表為空，無法建立類別映射。")
 
         by_index: dict[int, ClassMapEntry] = {entry.index: entry for entry in entries}
         lookup: dict[LabelId, list[int]] = {}
 
         for label_id, (expected_idx, expected_mid) in self.config.target_mappings.items():
-            matched_indices: list[int] = []
-
             entry_at_idx = by_index.get(expected_idx)
-            if entry_at_idx is not None and entry_at_idx.mid == expected_mid:
-                matched_indices.append(entry_at_idx.index)
-
-            for entry in entries:
-                if entry.mid == expected_mid and entry.index not in matched_indices:
-                    matched_indices.append(entry.index)
-
-            if not matched_indices:
-                actual_at_idx = by_index.get(expected_idx)
-                actual_desc = (
-                    f"索引 {expected_idx} 的 MID 為 {actual_at_idx.mid!r}"
-                    if actual_at_idx is not None
-                    else f"索引 {expected_idx} 不存在"
-                )
+            if entry_at_idx is None:
                 raise ValueError(
-                    f"目標類別 {label_id!r}（預期索引 {expected_idx}、MID {expected_mid!r}）"
-                    f"映射失敗：{actual_desc}且全表找不到符合的 MID。"
+                    f"[{source_label}] 目標類別 {label_id!r} 預期索引 {expected_idx} "
+                    f"（MID {expected_mid!r}）不存在於類別表中。"
                 )
 
-            lookup[label_id] = matched_indices
+            if entry_at_idx.mid != expected_mid:
+                raise ValueError(
+                    f"[{source_label}] 目標類別 {label_id!r} 索引 {expected_idx} 的 MID "
+                    f"為 {entry_at_idx.mid!r}，與預期的 {expected_mid!r} 不符。"
+                )
+
+            lookup[label_id] = [expected_idx]
 
         return lookup
+
+    def _load_and_verify_class_mappings(
+        self, model: Any
+    ) -> tuple[list[ClassMapEntry], dict[LabelId, list[int]]]:
+        """優先驗證模型內附類別表；若指定外部 CSV，則一併驗證並比對映射一致性。"""
+        model_csv_path = self._extract_model_class_map_path(model)
+        model_entries = _parse_class_map_csv(model_csv_path)
+        model_lookup = self._build_and_verify_index_lookup(
+            model_entries, source_label="模型內附類別表"
+        )
+
+        if self.config.class_map_csv_path is None:
+            return model_entries, model_lookup
+
+        external_csv_path = Path(self.config.class_map_csv_path)
+        if not external_csv_path.exists() or not external_csv_path.is_file():
+            raise FileNotFoundError(f"指定的外部類別表 CSV 不存在：{external_csv_path}")
+
+        external_entries = _parse_class_map_csv(external_csv_path)
+        external_lookup = self._build_and_verify_index_lookup(
+            external_entries, source_label="外部類別表 CSV"
+        )
+
+        if external_lookup != model_lookup:
+            raise ValueError(
+                f"外部類別表 CSV（{external_csv_path}）與模型內附類別表（{model_csv_path}）"
+                f"的必要類別映射不一致：外部={external_lookup}，模型={model_lookup}。"
+            )
+
+        return external_entries, model_lookup
 
     def load_model(self) -> None:
         """執行緒安全地載入 YAMNet 模型與類別表；失敗時不保留半成品狀態。"""
@@ -203,8 +220,7 @@ class SoundClassifier:
                 model = self._model_loader(source)
                 if model is None or not callable(model):
                     raise RuntimeError("載入的模型無效或不可呼叫。")
-                entries = self._load_entries_from_model(model)
-                resolved = self._build_and_verify_index_lookup(entries)
+                entries, resolved = self._load_and_verify_class_mappings(model)
             except Exception:
                 self._model = None
                 self._entries = []

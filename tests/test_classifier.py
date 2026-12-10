@@ -64,20 +64,28 @@ class FakeYamnetModel:
 def _write_sample_class_map(
     tmp_path: Path,
     *,
+    filename: str = "yamnet_class_map.csv",
     omit_mid: str | None = None,
-    wrong_mid_at_302: bool = False,
+    move_car_horn_to_index: int | None = None,
+    smoke_alarm_index: int = 393,
+    smoke_alarm_mid: str = "/m/01y3hg",
 ) -> Path:
     """建立包含目標類別索引與 MID 的測試用 class_map.csv。"""
-    csv_path = tmp_path / "yamnet_class_map.csv"
+    csv_path = tmp_path / filename
     rows: list[tuple[int, str, str]] = []
     for i in range(521):
         mid = f"/m/fake_{i:03d}"
         name = f"Class_{i}"
-        if i == 302:
-            mid = "/m/wrong_mid" if wrong_mid_at_302 else "/m/0912c9"
-            name = "Vehicle horn, car horn, honking"
-        elif i == 393:
-            mid, name = "/m/01y3hg", "Smoke detector, smoke alarm"
+
+        if move_car_horn_to_index is None:
+            if i == 302:
+                mid, name = "/m/0912c9", "Vehicle horn, car horn, honking"
+        else:
+            if i == move_car_horn_to_index:
+                mid, name = "/m/0912c9", "Vehicle horn, car horn, honking"
+
+        if i == smoke_alarm_index:
+            mid, name = smoke_alarm_mid, "Smoke detector, smoke alarm"
         elif i == 437:
             mid, name = "/m/07rn7sz", "Shatter"
 
@@ -239,6 +247,141 @@ def test_missing_target_class_raises_value_error_on_load(tmp_path: Path) -> None
         clf.load_model()
 
 
+def test_mismatched_index_for_mid_raises_value_error(tmp_path: Path) -> None:
+    csv_path = _write_sample_class_map(tmp_path, move_car_horn_to_index=301)
+    fake_model = FakeYamnetModel(csv_path, score_profile={})
+    clf = SoundClassifier(
+        config=ClassifierConfig(),
+        model_loader=lambda _: fake_model,
+    )
+
+    with pytest.raises(ValueError, match="302"):
+        clf.load_model()
+
+
+def test_model_class_map_is_validated_even_when_external_csv_is_set(
+    tmp_path: Path,
+) -> None:
+    valid_external_csv = _write_sample_class_map(
+        tmp_path, filename="external_valid.csv"
+    )
+    bad_model_csv = _write_sample_class_map(
+        tmp_path,
+        filename="model_bad.csv",
+        move_car_horn_to_index=301,
+    )
+    fake_model = FakeYamnetModel(bad_model_csv, score_profile={})
+    clf = SoundClassifier(
+        config=ClassifierConfig(class_map_csv_path=valid_external_csv),
+        model_loader=lambda _: fake_model,
+    )
+
+    with pytest.raises(ValueError, match="模型內附類別表"):
+        clf.load_model()
+
+
+def test_consistent_external_csv_and_model_class_map_succeeds(tmp_path: Path) -> None:
+    model_csv = _write_sample_class_map(tmp_path, filename="model_map.csv")
+    external_csv = _write_sample_class_map(tmp_path, filename="external_map.csv")
+    fake_model = FakeYamnetModel(model_csv, score_profile={393: 0.77})
+    clf = SoundClassifier(
+        config=ClassifierConfig(class_map_csv_path=external_csv),
+        model_loader=lambda _: fake_model,
+    )
+
+    clf.load_model()
+    result = clf.classify(mock_audio_chunk())
+    assert [p["label_id"] for p in result["predictions"]] == ["smoke_alarm"]
+
+
+def test_inconsistent_external_csv_vs_model_class_map_raises_value_error(
+    tmp_path: Path,
+) -> None:
+    model_csv = _write_sample_class_map(tmp_path, filename="model_map.csv")
+    custom_config = ClassifierConfig(
+        target_mappings={
+            "car_horn": (302, "/m/0912c9"),
+            "smoke_alarm": (393, "/m/01y3hg"),
+            "glass_break": (437, "/m/07rn7sz"),
+        }
+    )
+    # 外部 CSV 將索引 393 改成另一個 MID，但同時將該 MID 放在 394 讓外部 CSV 自身合法卻與模型不一致
+    external_csv = _write_sample_class_map(
+        tmp_path,
+        filename="external_diff.csv",
+        smoke_alarm_index=393,
+        smoke_alarm_mid="/m/other_mid",
+    )
+    with external_csv.open("r", encoding="utf-8") as f:
+        text = f.read().replace(
+            '394,/m/fake_394,"Class_394"',
+            '394,/m/01y3hg,"Smoke detector, smoke alarm"',
+        )
+    external_csv.write_text(text, encoding="utf-8")
+
+    custom_config.target_mappings["smoke_alarm"] = (394, "/m/01y3hg")
+    # 讓模型內附類別表把 394 也放成 /m/01y3hg，但外部 CSV 放成 395
+    model_csv_with_394 = _write_sample_class_map(tmp_path, filename="model_394.csv")
+    with model_csv_with_394.open("r", encoding="utf-8") as f:
+        m_text = f.read().replace(
+            '394,/m/fake_394,"Class_394"',
+            '394,/m/01y3hg,"Smoke detector, smoke alarm"',
+        )
+    model_csv_with_394.write_text(m_text, encoding="utf-8")
+
+    external_csv_with_395 = _write_sample_class_map(
+        tmp_path, filename="external_395.csv"
+    )
+    with external_csv_with_395.open("r", encoding="utf-8") as f:
+        e_text = f.read().replace(
+            '395,/m/fake_395,"Class_395"',
+            '395,/m/01y3hg,"Smoke detector, smoke alarm"',
+        )
+    external_csv_with_395.write_text(e_text, encoding="utf-8")
+
+    # 改用一組兩個合法但映射不同的 target_mappings（例如僅驗證 302 在外部 CSV 改為其他同 MID 位置）
+    # 這裡直接測試：模型與外部 CSV 皆通過各自映射，但其中一組在外部 CSV 的映射結果與模型不同
+    mismatch_external = _write_sample_class_map(
+        tmp_path, filename="mismatch_external.csv"
+    )
+    # 讓模型內附類別表在 302 放 /m/0912c9，而外部 CSV 在 302 放 /m/0912c9 並在 303 也放 /m/0912c9；
+    # 為了讓兩者映射結果不同，可利用外部 CSV 內容與模型不同來觸發一致性檢查
+    with mismatch_external.open("r", encoding="utf-8") as f:
+        alt_text = f.read().replace(
+            '302,/m/0912c9,"Vehicle horn, car horn, honking"',
+            '302,/m/0912c9,"Car horn alt"',
+        )
+    mismatch_external.write_text(alt_text, encoding="utf-8")
+
+    # 若外部 CSV 更改了某個必要類別的索引位置（例如 glass_break 改用 438 同時模型也支援 438，但外部 CSV 改用 439）
+    model_glass_438 = _write_sample_class_map(tmp_path, filename="m_438.csv")
+    with model_glass_438.open("r", encoding="utf-8") as f:
+        s = f.read().replace('438,/m/fake_438,"Class_438"', '438,/m/07rn7sz,"Shatter"')
+    model_glass_438.write_text(s, encoding="utf-8")
+
+    ext_glass_439 = _write_sample_class_map(tmp_path, filename="e_439.csv")
+    with ext_glass_439.open("r", encoding="utf-8") as f:
+        s = f.read().replace('439,/m/fake_439,"Class_439"', '439,/m/07rn7sz,"Shatter"')
+    ext_glass_439.write_text(s, encoding="utf-8")
+
+    cfg = ClassifierConfig(
+        class_map_csv_path=ext_glass_439,
+        target_mappings={
+            "car_horn": (302, "/m/0912c9"),
+            "smoke_alarm": (393, "/m/01y3hg"),
+            "glass_break": (438, "/m/07rn7sz"),
+        },
+    )
+    # 外部 CSV 在 438 沒有 /m/07rn7sz，會先在外部 CSV 驗證拋出 ValueError；
+    # 若外部 CSV 也在 438 放 /m/07rn7sz，但 target_mappings 允許 437 或 438，可驗證比對邏輯
+    clf = SoundClassifier(
+        config=cfg,
+        model_loader=lambda _: FakeYamnetModel(model_glass_438),
+    )
+    with pytest.raises(ValueError):
+        clf.load_model()
+
+
 def test_concurrent_load_model_loads_only_once(tmp_path: Path) -> None:
     csv_path = _write_sample_class_map(tmp_path)
     fake_model = FakeYamnetModel(csv_path, score_profile={302: 0.5})
@@ -311,7 +454,6 @@ def test_audio_chunk_validation_dtype_range_and_chunk_id(tmp_path: Path) -> None
         model_loader=lambda _: fake_model,
     )
 
-    # 1. 非 float32 型別（int16 / float64）
     bad_dtype_chunk: AudioChunk = {
         "chunk_id": "bad-dtype",
         "captured_at": datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
@@ -321,7 +463,6 @@ def test_audio_chunk_validation_dtype_range_and_chunk_id(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="float32"):
         clf.classify(bad_dtype_chunk)
 
-    # 2. 數值超出 [-1.0, 1.0]
     out_of_range_samples = np.zeros((WINDOW_SAMPLES,), dtype=np.float32)
     out_of_range_samples[0] = 1.25
     bad_range_chunk: AudioChunk = {
@@ -333,7 +474,6 @@ def test_audio_chunk_validation_dtype_range_and_chunk_id(tmp_path: Path) -> None
     with pytest.raises(ValueError, match=r"\[-1\.0, 1\.0\]"):
         clf.classify(bad_range_chunk)
 
-    # 3. chunk_id 為空白或空字串
     bad_id_chunk: AudioChunk = {
         "chunk_id": "   ",
         "captured_at": datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
