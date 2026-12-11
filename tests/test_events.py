@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+import time
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -335,3 +336,138 @@ def test_commit_failure_rolls_back(db, monkeypatch):
     assert _count(db) == 0
     events.save_event(make_event(2), db)  # 資料庫仍可正常使用
     assert _count(db) == 1
+
+
+# ---------- load_event_snapshot ----------
+def test_snapshot_matches_separate_queries_when_idle(db):
+    for n in range(1, 6):
+        events.save_event(make_event(n), db)
+    events.acknowledge_event("event-002", T0 + timedelta(seconds=60), db)
+    snapshot = events.load_event_snapshot(db_path=db)
+    assert snapshot["history"] == events.list_events(db_path=db)
+    assert snapshot["unacknowledged"] == events.list_unacknowledged(db_path=db)
+
+
+def test_snapshot_empty_database(db):
+    assert events.load_event_snapshot(db_path=db) == {"history": [], "unacknowledged": []}
+
+
+def test_snapshot_keeps_history_limit_but_not_unacknowledged_limit(db):
+    for n in range(1, 121):
+        events.save_event(make_event(n), db)
+    snapshot = events.load_event_snapshot(db_path=db)
+    assert len(snapshot["history"]) == 100
+    assert len(snapshot["unacknowledged"]) == 120
+    assert len(events.load_event_snapshot(5, db_path=db)["history"]) == 5
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.5, "3", None, True])
+def test_snapshot_rejects_bad_limit(db, limit):
+    with pytest.raises(ValueError):
+        events.load_event_snapshot(limit, db_path=db)
+
+
+class _RunAfterFirstSelect:
+    """包裝連線：第一次 SELECT 執行後呼叫 hook（模擬兩次查詢之間有人確認）。"""
+
+    def __init__(self, conn, hook):
+        self._conn = conn
+        self._hook = hook
+
+    def execute(self, sql, *args):
+        cursor = self._conn.execute(sql, *args)
+        if sql.lstrip().upper().startswith("SELECT") and self._hook is not None:
+            hook, self._hook = self._hook, None
+            hook()
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_snapshot_is_consistent_when_ack_happens_between_queries(db, monkeypatch):
+    for n in range(1, 4):
+        events.save_event(make_event(n), db)
+
+    errors = []
+
+    def acknowledge_elsewhere():
+        try:
+            events.acknowledge_event("event-003", T0 + timedelta(seconds=60), db)
+        except Exception as exc:  # pragma: no cover - 失敗時由下方斷言回報
+            errors.append(exc)
+
+    writer = threading.Thread(target=acknowledge_elsewhere)
+
+    def hook():
+        writer.start()
+        time.sleep(0.3)  # 讓另一個工作階段確實開始確認
+
+    real_open = events._open
+    main_thread = threading.current_thread()
+
+    def open_with_hook(path):
+        conn = real_open(path)
+        # 只包裝讀取快照的連線；另一個工作階段使用一般連線
+        if threading.current_thread() is main_thread:
+            return _RunAfterFirstSelect(conn, hook)
+        return conn
+
+    monkeypatch.setattr(events, "_open", open_with_hook)
+    snapshot = events.load_event_snapshot(db_path=db)
+    monkeypatch.undo()
+    writer.join(timeout=15)
+
+    assert errors == []
+    # 快照內兩份資料看到同一個時間點：event-003 在兩邊都還是 active
+    by_id = {e["event_id"]: e for e in snapshot["history"]}
+    assert by_id["event-003"]["status"] == "active"
+    assert "event-003" in {e["event_id"] for e in snapshot["unacknowledged"]}
+    # 快照結束後，確認才生效
+    assert events.get_event("event-003", db)["status"] == "acknowledged"
+    after = events.load_event_snapshot(db_path=db)
+    assert "event-003" not in {e["event_id"] for e in after["unacknowledged"]}
+
+
+def test_snapshot_stays_consistent_under_concurrent_acknowledgements(db):
+    total = 60
+    for n in range(1, total + 1):
+        events.save_event(make_event(n), db)
+
+    violations = []
+    errors = []
+    stop = threading.Event()
+
+    def reader():
+        try:
+            while not stop.is_set():
+                snap = events.load_event_snapshot(total, db_path=db)
+                active_in_history = {
+                    e["event_id"] for e in snap["history"] if e["status"] == "active"
+                }
+                unacknowledged = {e["event_id"] for e in snap["unacknowledged"]}
+                if active_in_history != unacknowledged:
+                    violations.append((active_in_history ^ unacknowledged))
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def acknowledger(start):
+        try:
+            for n in range(start, total + 1, 3):
+                events.acknowledge_event(f"event-{n:03d}", T0 + timedelta(seconds=100 + n), db)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    writers = [threading.Thread(target=acknowledger, args=(i,)) for i in (1, 2, 3)]
+    for thread in readers + writers:
+        thread.start()
+    for thread in writers:
+        thread.join(timeout=30)
+    stop.set()
+    for thread in readers:
+        thread.join(timeout=30)
+
+    assert errors == []
+    assert violations == []
+    assert events.load_event_snapshot(total, db_path=db)["unacknowledged"] == []
