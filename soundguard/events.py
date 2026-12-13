@@ -4,6 +4,7 @@
 - 時間以 UTC 字串（如 2026-12-10T12:00:01.000000Z）儲存，讀回為帶時區 datetime。
 - 同一 event_id 不重複寫入；已確認的事件保留第一次確認時間，且不會退回 active。
 - 確認時間（acknowledged_at）不可早於偵測時間（detected_at）。
+- load_event_snapshot 在同一個讀取交易內取得歷史紀錄與待確認事件，兩者一致。
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, TypedDict, get_args
 
 from soundguard.contracts import (
     AlertEvent,
@@ -195,6 +196,25 @@ def _transaction(db_path: str | Path | None) -> Iterator[sqlite3.Connection]:
             raise
 
 
+@contextmanager
+def _read_transaction(db_path: str | Path | None) -> Iterator[sqlite3.Connection]:
+    """唯讀交易：交易內的多次查詢看到同一份資料，結束時一律放開。"""
+    with _connection(db_path) as conn:
+        conn.execute("BEGIN")  # 第一次查詢時取得讀取鎖，直到結束才釋放
+        try:
+            yield conn
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+
+
+class EventSnapshot(TypedDict):
+    """同一時間點的事件快照。"""
+
+    history: list[AlertEvent]  # 最新 limit 筆，由新到舊
+    unacknowledged: list[AlertEvent]  # 全部 active 事件，由新到舊，不限筆數
+
+
 # ---------- 對外介面 ----------
 def init_db(db_path: str | Path | None = None) -> None:
     """建立資料庫檔案與 events 資料表（已存在則不動）。"""
@@ -291,3 +311,29 @@ def list_unacknowledged(db_path: str | Path | None = None) -> list[AlertEvent]:
             " ORDER BY detected_at DESC, event_id DESC"
         ).fetchall()
     return [_row_to_event(row) for row in rows]
+
+
+def load_event_snapshot(
+    limit: int = 100, db_path: str | Path | None = None
+) -> EventSnapshot:
+    """在同一個讀取交易內取得歷史紀錄與待確認事件。
+
+    history 最多 limit 筆（與 list_events 相同），unacknowledged 不限筆數
+    （與 list_unacknowledged 相同）。兩者來自同一份資料，不會因為中途有人
+    確認事件而不同步。
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    with _read_transaction(db_path) as conn:
+        history_rows = conn.execute(
+            "SELECT * FROM events ORDER BY detected_at DESC, event_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        active_rows = conn.execute(
+            "SELECT * FROM events WHERE status = 'active'"
+            " ORDER BY detected_at DESC, event_id DESC"
+        ).fetchall()
+    return {
+        "history": [_row_to_event(row) for row in history_rows],
+        "unacknowledged": [_row_to_event(row) for row in active_rows],
+    }
