@@ -1,13 +1,18 @@
 """從 Streamlit 入口驗證實際操作。"""
 
 from datetime import UTC, datetime, timedelta
+from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from soundguard.events import save_event
 from soundguard.controller import MockController, MonitoringSnapshot, STEP_SECONDS
-from tests.fixtures import mock_alert_event
+from soundguard import ui
+from tests.fixtures import mock_alert_event, mock_audio_chunk
 
 
 def test_mock_monitoring_uses_session_state_and_prioritizes_high_alert() -> None:
@@ -24,7 +29,11 @@ def test_mock_monitoring_uses_session_state_and_prioritizes_high_alert() -> None
     assert "監測已停止" in app.info[0].value
     app.button[0].click().run()
     assert app.metric[0].value == "監測中"
+    assert not app.get("plotly_chart")
+    app.toggle(key="sg-analysis").set_value(True).run()
     assert len(app.get("plotly_chart")) == 2
+    app.toggle(key="sg-analysis").set_value(False).run()
+    assert not app.get("plotly_chart")
     assert not app.dataframe
     app.radio(key="sg-mode").set_value("indoor").run()
     app.radio(key="sg-view").set_value("歷史紀錄").run()
@@ -56,6 +65,26 @@ def test_mock_monitoring_uses_session_state_and_prioritizes_high_alert() -> None
     assert len(app.get("plotly_chart")) == 1
     assert not app.dataframe
     assert [event["mode"] for event in controller.get_snapshot().recent_events] == ["indoor", "general"]
+
+
+def test_analysis_preference_survives_navigation_without_rendering_live_charts() -> None:
+    app = AppTest.from_file("app.py").run()
+    app.button[0].click().run()
+    app.toggle(key="sg-analysis").set_value(True).run()
+    assert len(app.get("plotly_chart")) == 2
+    app.radio(key="sg-view").set_value("歷史紀錄").run()
+    assert not app.toggle and not app.get("plotly_chart")
+    app.radio(key="sg-view").set_value("事件統計").run()
+    assert not app.toggle and len(app.get("plotly_chart")) == 1
+    app.radio(key="sg-view").set_value("即時監測").run()
+    assert not app.exception
+    assert app.toggle(key="sg-analysis").value
+    assert len(app.get("plotly_chart")) == 2
+    app.toggle(key="sg-analysis").set_value(False).run()
+    app.radio(key="sg-view").set_value("歷史紀錄").run()
+    app.radio(key="sg-view").set_value("即時監測").run()
+    assert not app.toggle(key="sg-analysis").value
+    assert not app.get("plotly_chart")
 
 
 def test_restart_preserves_confirmed_event_in_same_session() -> None:
@@ -93,13 +122,121 @@ def test_restart_preserves_confirmed_event_in_same_session() -> None:
     assert history.iloc[1]["確認時間"] == "12/10 08:00:01"
 
 
-def test_real_mode_without_official_modules_is_explicitly_unavailable(monkeypatch) -> None:
+def test_classification_states_and_quiet_audio_readout() -> None:
+    audio = mock_audio_chunk()
+    audio["samples"] = np.full(audio["samples"].shape, 0.000092, dtype=np.float32)
+    snapshot = MonitoringSnapshot("starting", "general", None, None, None, [], pending_events=[])
+    fake = SimpleNamespace(get_snapshot=lambda: snapshot, start=lambda: None,
+                           stop=lambda: None, set_mode=lambda mode: None)
+    app = AppTest.from_file("app.py")
+    app.session_state["soundguard_controller"] = fake
+    for phase, name in ui.STARTUP_NAMES.items():
+        snapshot = replace(snapshot, startup_phase=phase)
+        app.run()
+        assert app.metric[0].value == name
+    snapshot = replace(snapshot, status="running", startup_phase=None)
+    app.run()
+    assert any("等待第一個完整音訊視窗" in item.value for item in app.caption)
+    snapshot = replace(snapshot, received_windows=1)
+    app.run()
+    assert any("等待推論結果" in item.value for item in app.caption)
+    snapshot = replace(
+        snapshot, latest_audio=audio,
+        classification={"chunk_id": audio["chunk_id"], "predictions": []},
+        processed_windows=1, empty_results=1, last_inference_ms=12.3,
+        dropped_blocks=2, dropped_windows=1,
+    )
+    app.run()
+    assert any("最近一筆推論已完成" in item.value for item in app.caption)
+    assert any("空結果 1" in item.value and "12.3 ms" in item.value for item in app.caption)
+    assert any("原始音訊區塊遺失 2" in item.value for item in app.caption)
+    app.toggle(key="sg-analysis").set_value(True).run()
+    assert any("峰值 92 μ · RMS 92 μ" in item.value for item in app.caption)
+    snapshot = replace(
+        snapshot,
+        classification={"chunk_id": audio["chunk_id"], "predictions": [{"label_id": "car_horn", "score": 0.06}]},
+        inference_in_progress=True,
+    )
+    app.run()
+    assert any("下一個視窗正在推論" in item.value for item in app.caption)
+    assert any("尚未觸發新警示" in item.value for item in app.caption)
+    assert not app.exception
+
+
+def test_chart_polling_skips_duplicate_windows_and_clears_on_stop(monkeypatch) -> None:
+    callbacks = []
+    plotted = []
+    captions = []
+    audio = mock_audio_chunk()
+    snapshot = MonitoringSnapshot("running", "general", audio, None, None, [])
+    state = {ui.SNAPSHOT_KEY: snapshot}
+    placeholder = SimpleNamespace(caption=captions.append, container=nullcontext)
+
+    def fragment(*, run_every):
+        assert run_every == 1.0
+
+        def register(callback):
+            callbacks.append(callback)
+            return callback
+
+        return register
+
+    monkeypatch.setattr(ui.st, "caption", lambda text: None)
+    monkeypatch.setattr(ui.st, "empty", lambda: placeholder)
+    monkeypatch.setattr(ui.st, "fragment", fragment)
+    monkeypatch.setattr(ui.st, "session_state", state)
+    monkeypatch.setattr(ui, "_show_signals", lambda item: plotted.append(item.latest_audio["chunk_id"]))
+
+    ui._render_analysis()
+    tick = callbacks[0]
+    tick()
+    tick()
+    state[ui.SNAPSHOT_KEY] = replace(snapshot, latest_audio=dict(audio, chunk_id="next"))
+    tick()
+    tick()
+    state[ui.SNAPSHOT_KEY] = replace(snapshot, status="stopped", latest_audio=None)
+    tick()
+    tick()
+    assert plotted == [audio["chunk_id"], "next"]
+    assert len(captions) == 2
+
+
+def test_downsampling_keeps_narrow_peaks() -> None:
+    values = np.zeros(15600, dtype=np.float32)
+    values[[301, 302]] = [-0.8, 0.9]
+    indices = ui._bucket_indices(values, 256, extrema=True)
+    assert len(indices) <= 512
+    assert {301, 302}.issubset(indices)
+    assert np.all(np.diff(indices) >= 0)
+    assert 302 in ui._bucket_indices(values, 510)
+
+
+def test_real_mode_renders_sqlite_history_and_analytics(monkeypatch, tmp_path) -> None:
+    from tests.test_real_controller import wait_for
+
+    database = tmp_path / "soundguard.sqlite3"
+    event = mock_alert_event()
+    save_event(event, db_path=database)
     monkeypatch.setenv("SOUNDGUARD_MODE", "real")
+    monkeypatch.setenv("SOUNDGUARD_DB_PATH", str(database))
     app = AppTest.from_file("app.py").run()
+    controller = app.session_state["soundguard_controller"]
+    wait_for(lambda: len(controller.get_snapshot().recent_events) == 1)
+    app.radio(key="sg-view").set_value("歷史紀錄").run()
     assert not app.exception
     assert any("真實監測模式" in item.proto.body for item in app.get("html"))
-    assert app.button[0].disabled
-    assert "需要正式分類器與事件儲存模組" in app.error[0].value
+    assert not app.button[0].disabled
+    assert app.dataframe[0].value.iloc[0]["聲音"] == "汽車喇叭"
+    app.radio(key="sg-view").set_value("事件統計").run()
+    assert [metric.value for metric in app.metric[1:]] == ["1", "1", "1"]
+    assert len(app.get("plotly_chart")) == 1
+    app.button(key=f"ack-{event['event_id']}").click().run()
+    wait_for(lambda: not controller.get_snapshot().pending_events)
+    app.run()
+    assert app.radio(key="sg-view").value == "事件統計"
+    assert [metric.value for metric in app.metric[1:]] == ["1", "0", "1"]
+    app.radio(key="sg-view").set_value("歷史紀錄").run()
+    assert app.dataframe[0].value.iloc[0]["狀態"] == "已確認"
 
 
 def test_unsaved_real_alert_is_visible_but_not_in_history() -> None:

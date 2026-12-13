@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>即時高危險警示播報</title>
+<style>
+  #alert {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+</style>
+<div id="alert" role="alert" aria-atomic="true"></div>
+<script>
+  const region = document.getElementById("alert");
+  const seen = new Set();
+  let sessionKey;
+
+  function send(type, details) {
+    window.parent.postMessage({isStreamlitMessage: true, type, ...details}, "*");
+  }
+
+  window.addEventListener("message", ({source, data}) => {
+    if (source !== window.parent || data?.type !== "streamlit:render") return;
+    if (!sessionKey) {
+      sessionKey = "soundguard-alerts-" + data.args.session;
+      try {
+        for (const id of JSON.parse(sessionStorage.getItem(sessionKey) || "[]")) seen.add(id);
+      } catch {
+        // 瀏覽器封鎖儲存時，仍在同一個播報區內去重。
+      }
+    }
+
+    const announcements = [];
+    for (const alert of data.args.alerts) {
+      if (seen.has(alert.id)) continue;
+      seen.add(alert.id);
+      announcements.push(alert.text);
+    }
+    if (!announcements.length) return;
+    // 相同聲音可能再次觸發，用新文字節點通知輔助技術。
+    region.replaceChildren(document.createTextNode(announcements.join(" ")));
+    while (seen.size > 256) seen.delete(seen.values().next().value);
+    try {
+      sessionStorage.setItem(sessionKey, JSON.stringify([...seen]));
+    } catch {
+      // iframe 仍保有目前的播報紀錄。
+    }
+  });
+
+  send("streamlit:componentReady", {apiVersion: 1});
+  send("streamlit:setFrameHeight", {height: 1});
+</script>
+</html>

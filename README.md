@@ -198,13 +198,24 @@ TensorFlow Hub 所需的 TF-Keras 版本與 TensorFlow 對齊，並保留提供 
 
 ### 5. 啟動應用程式
 
-待網頁介面模組完成並建立 `app.py` 後，可使用以下指令啟動：
+預設為 Mock 模擬模式，可用合成資料操作介面：
 
 ```powershell
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-目前專案仍處於開發階段，尚未完成的功能可能無法直接執行。
+真實模式使用執行 Python 的電腦所連接的麥克風。請把 `.\models\yamnet` 換成已存在的 YAMNet SavedModel 目錄：
+
+```powershell
+$env:SOUNDGUARD_MODE = 'real'
+$env:SOUNDGUARD_YAMNET_MODEL_DIR = (Resolve-Path '.\models\yamnet').Path
+if (-not (Test-Path (Join-Path $env:SOUNDGUARD_YAMNET_MODEL_DIR 'saved_model.pb'))) {
+    throw '找不到 saved_model.pb，請改用既有的 YAMNet SavedModel 目錄。'
+}
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+開啟監測台後，按「開始監測」才會載入模型與開啟麥克風。歷史預設儲存在 `data/local/`，可在啟動前用 `SOUNDGUARD_DB_PATH` 指定另一個 SQLite 檔案路徑。要回到 Mock 模式，將 `SOUNDGUARD_MODE` 設為 `mock` 後重啟 Streamlit。
 
 ### 6. YAMNet 模型設定
 
@@ -218,7 +229,9 @@ $env:TFHUB_CACHE_DIR = Join-Path (Get-Location) 'models'
 
 讓下載的模型使用已被 Git 排除的本機目錄 `models/`。
 
-模型以官方教學的 YAMNet v1 為基準，並規劃支援從本機 SavedModel 路徑載入，以便進行離線 Demo。
+模型以官方教學的 YAMNet v1 為基準。設定 `SOUNDGUARD_YAMNET_MODEL_DIR` 後，B 直接讀取本機 SavedModel。沿用此設定執行 `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`，會以合成音訊與暫存 SQLite 執行正式接線測試。未指定本機模型的環境會略過這項測試。
+
+Windows 若出現 TensorFlow 的 `access violation` 診斷，請一併確認 Python 程序是否仍在執行、能否完成推論及測試退出碼。整合測試曾印出這類診斷，仍完成推論並以退出碼 `0` 結束。若程序實際中止，請保留當時的診斷與退出碼。
 
 參考：[官方 YAMNet 教學](https://www.tensorflow.org/hub/tutorials/yamnet)
 

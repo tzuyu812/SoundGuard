@@ -45,13 +45,15 @@ E 負責 `events` 表。鍵值和欄名與 `AlertEvent` 對應。
 
 | 模組 | 呼叫方式 |
 | --- | --- |
-| A | `start_capture(on_chunk: Callable[[AudioChunk], None]) -> None` 與 `stop_capture() -> None`。由 A 的前處理端交付完整視窗。另提供純函式 `compute_spectrum(chunk: AudioChunk) -> tuple[NDArray[np.float32], NDArray[np.float32]]`，可直接用音訊 fixture 開發與測試。 |
-| B | `load_model() -> None` 載入一次。 `classify(chunk: AudioChunk) -> ClassificationResult` 處理單一視窗。 |
-| C | `evaluate(result: ClassificationResult, mode: Mode, detected_at: datetime) -> list[AlertEvent]` 回傳零或多筆新事件。 `acknowledge(event_id: str, at: datetime) -> AlertEvent | None` 確認事件，未知 ID 回傳 `None`。 |
+| A | D 使用 `AudioCapture(on_error=...)` 的 `start(on_chunk)`、`stop()`、`state`、`dropped_blocks`。視窗由 A 的背景前處理交付，頻譜使用 `compute_spectrum(chunk)`。 |
+| B | D 在背景呼叫 `SoundClassifier.load_model()`、`classify(chunk)`。同一控制器停止再開始時沿用模型。指定 `SOUNDGUARD_YAMNET_MODEL_DIR` 可直接使用本機 SavedModel。 |
+| C | `AlertEngine.evaluate(result, mode, detected_at)` 回傳零或多筆新事件。D 在斷點呼叫 `AlertEngine.break_continuity()` 清除連擊，保留冷卻及既有事件。正式模式以 E 回傳的已提交資料為確認依據。 |
 | D | `render() -> None` 由 `app.py` 呼叫。畫面送出操作並讀取下文的監測快照，可先以提供同一組介面的 Mock 開發。 |
-| E | `save_event(event: AlertEvent) -> None` 成功返回前提交交易。D 透過 `get_event(event_id: str) -> AlertEvent \| None` 取得最終紀錄。 `list_events(limit: int = 100) -> list[AlertEvent]` 依偵測時間由新到舊回傳。 `list_unacknowledged() -> list[AlertEvent]` 查詢所有待確認事件。 `acknowledge(event_id: str, at: datetime) -> AlertEvent \| None` 回傳已提交的確認結果，未知 ID 回傳 `None`。 `summarize(events: list[AlertEvent]) -> pandas.DataFrame` 回傳供 Plotly 使用的 `label_id` 和 `count` 欄。 |
+| E | D 的 `SQLiteEventStore` 將同一資料庫路徑傳給 `save_event`、`get_event`、`list_events`、`list_unacknowledged` 及 `acknowledge_event`。E 負責逐次開關連線與提交交易。歷史顯示最近 100 筆、待確認事件另外查詢，類別統計由 E 的 `summarize(events)` 整理。 |
 
 A、B、C、E 透過契約交換資料，依序為 A → B → C → E。應用入口負責接線，各功能模組只匯入必要的共用型別，避免彼此循環匯入。
+
+A 目前在原始音訊溢位時會重置重取樣與視窗緩衝。D 依區塊遺失量、視窗時間間距及推論佇列丟棄判斷斷點。A 的獨立斷點通知和明確的裝置釋放結果仍待接入，現階段沿用 D 的清理期限與所有權保護。
 
 D 從快照的 `latest_audio` 取得最近的 `AudioChunk`，以樣本索引除以 `sample_rate_hz` 取得相對秒數。若需要減少 Plotly 資料量，時間和振幅使用同一組索引降採樣。頻譜在背景用同一個音訊視窗計算，結果依序為 `frequencies_hz` 和 `magnitudes`，兩者皆為等長且值有限的一維 `float32` 陣列。頻率由 0 至 Nyquist 頻率遞增，振幅為非負線性值。尚無頻譜或未啟用時，快照以 `None` 表示。
 
@@ -61,7 +63,7 @@ D 從快照的 `latest_audio` 取得最近的 `AudioChunk`，以樣本索引除�
 
 即時警示可先以「尚未儲存」顯示，與已儲存的待確認事件一起按危險等級排序。尚未確認儲存結果的警示無法確認，也不列入歷史。寫入或補寫成功後，D 按 `event_id` 讀取儲存端的最終紀錄，再更新歷史及待確認快照。確認操作同樣以已提交的結果更新畫面，並保留第一次確認時間。真實模式的「重新整理歷史紀錄」會在背景更新已儲存事件和待確認事件。
 
-D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新警示與 Plotly 波形。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制應可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面用狀態回報進度。模型載入失敗、裝置錯誤與資料遺失應在畫面可見。歷史查詢也可由背景定期更新快照，避免畫面等待資料庫。本設計可利用 fragment 的獨立更新能力，實際延遲和裝置釋放在 Demo 電腦驗證。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
+D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新監測狀態與警示。即時監測頁面開啟進階分析時，圖表每秒檢查一次，在有新視窗時重繪。進階分析開關保留在同一 Session。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面回報進度及異常。歷史查詢由背景工作處理，避免畫面等待資料庫。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
 
 ### UI 與背景工作的最小介面
 
@@ -80,6 +82,12 @@ D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新警示�
 | `dropped_blocks` | `int`，本次監測中因佇列滿而捨棄的原始音訊區塊數。 |
 | `dropped_windows` | `int`，D 的推論佇列滿時捨棄的完整音訊視窗數，與原始區塊數分開記錄。 |
 | `error` | 供畫面顯示的簡短錯誤訊息 `str`，無錯誤時為 `None`。開發診斷資訊另寫本機日誌。 |
+
+正式模式由跨功能區共用的監測 fragment 每 0.5 秒送出 `heartbeat()`。連續 20 秒未收到刷新時，背景工作呼叫既有停止流程。短暫斷線後若恢復原 Session，可接續監測。逾時後需手動開始。模型正在載入時會取消後續開啟麥克風，載入函式本身會正常返回後結束。
+
+推論期間以 `inference_in_progress` 表示正在處理。新視窗的音訊、頻譜、分類、警示及完成診斷一併發布。新偵測的高危險事件另由 UI 依事件 ID 播報，SQLite 歷史刷新不會重新播報。
+
+待 E 提供單一 SQLite 讀取交易的查詢後，D 會從 `SQLiteEventStore` 接入，並由 `RealController._reload_history()` 一次發布查詢結果。建議介面為 `read_history_snapshot(limit: int) -> tuple[list[AlertEvent], list[AlertEvent]]`，第一項是最近 `limit` 筆事件，第二項是完整待確認清單。目前兩項仍是分開讀取。
 
 快照各欄對應同一時點，已發佈的資料由 UI 唯讀使用。發生模型、音訊裝置或資料庫的致命錯誤時，停止背景工作並釋放資源，保留錯誤狀態供 UI 顯示，直到使用者重新啟動。佇列容量以原始音訊區塊數設定。A 與整合者在確認 callback 區塊長度後決定上限，並於 12/13 整合時實測延遲及溢位。
 

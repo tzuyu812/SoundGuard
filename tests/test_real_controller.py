@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 import soundguard.real_controller as real_controller
 
+from soundguard.alert_engine import AlertEngine
 from soundguard.audio import AudioCapture, compute_spectrum
-from soundguard.real_controller import RealController, _AlertEngineAdapter, create_real_controller
+from soundguard.real_controller import RealController
 from tests.fixtures import mock_alert_event, mock_audio_chunk
 
 
@@ -41,6 +42,9 @@ class ClassifierStub:
         self.hold_load = None
         self.hold_classify = None
 
+    def prepare_model(self):
+        pass
+
     def load_model(self):
         self.loads += 1
         self.loading.set()
@@ -64,7 +68,7 @@ class AlertStub:
         return [dict(mock_alert_event(), event_id=result["chunk_id"], chunk_id=result["chunk_id"],
                      detected_at=detected_at, mode=mode)]
 
-    def break_continuity(self, mode, at):
+    def break_continuity(self):
         self.calls.append("gap")
 
 
@@ -115,9 +119,9 @@ class StoreStub:
         return event
 
 
-def wait_for(condition):
+def wait_for(condition, timeout=5):
     # 等待明確的狀態，測試結果不依賴固定的執行緒順序。
-    deadline = monotonic() + 5
+    deadline = monotonic() + timeout
     while monotonic() < deadline:
         if condition():
             return
@@ -206,6 +210,152 @@ def test_stop_during_model_load_and_restart(rig):
     assert rig.classifier.loads == 1 and rig.capture.starts == 1
 
 
+def test_startup_phases_are_published_before_monitoring(rig, monkeypatch):
+    entered = [Event() for _ in range(3)]
+    release = [Event() for _ in range(3)]
+
+    def block(index, fn):
+        def wrapped(*args):
+            entered[index].set()
+            assert release[index].wait(3)
+            return fn(*args)
+
+        return wrapped
+
+    monkeypatch.setattr(rig.classifier, "prepare_model", block(0, rig.classifier.prepare_model))
+    monkeypatch.setattr(rig.classifier, "load_model", block(1, rig.classifier.load_model))
+    monkeypatch.setattr(rig.capture, "start", block(2, rig.capture.start))
+    controller = rig.controller
+    controller.start()
+    try:
+        for index, phase in enumerate(("initializing", "loading_model", "opening_microphone")):
+            assert entered[index].wait(2)
+            assert controller.get_snapshot().startup_phase == phase
+            release[index].set()
+        wait_for(lambda: controller.get_snapshot().status == "running")
+        assert controller.get_snapshot().startup_phase is None
+    finally:
+        for event in release:
+            event.set()
+
+
+def test_reports_raw_loss_while_waiting_and_tracks_empty_inference(rig, monkeypatch):
+    entered = Event()
+    finish = Event()
+
+    def classify(chunk):
+        entered.set()
+        assert finish.wait(3)
+        return {"chunk_id": chunk["chunk_id"], "predictions": []}
+
+    monkeypatch.setattr(rig.classifier, "classify", classify)
+    monkeypatch.setattr(rig.alerts, "evaluate", lambda *args: [])
+    controller = rig.controller
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    rig.capture.dropped_blocks = 4
+    wait_for(lambda: controller.get_snapshot().dropped_blocks == 4)
+    assert controller.get_snapshot().received_windows == 0
+    try:
+        rig.capture.emit(chunk(0))
+        assert entered.wait(2)
+        waiting = controller.get_snapshot()
+        assert waiting.received_windows == 1
+        assert waiting.processed_windows == 0
+        assert waiting.classification is None
+        assert waiting.inference_in_progress
+    finally:
+        finish.set()
+
+    wait_for(lambda: controller.get_snapshot().classification is not None)
+    result = controller.get_snapshot()
+    assert result.processed_windows == result.empty_results == 1
+    assert result.last_inference_ms is not None and result.last_inference_ms >= 0
+    assert not result.inference_in_progress
+    assert not result.latest_triggered_alert
+
+
+def test_window_diagnostics_wait_for_spectrum_and_alert(rig, monkeypatch):
+    calculating = Event()
+    finish = Event()
+
+    def calculate(audio):
+        if audio["chunk_id"] == "1":
+            calculating.set()
+            assert finish.wait(3)
+        return compute_spectrum(audio)
+
+    controller = rig.controller
+    monkeypatch.setattr(controller, "_compute_spectrum", calculate)
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    rig.capture.emit(chunk(0))
+    wait_for(lambda: controller.get_snapshot().processed_windows == 1)
+    previous = controller.get_snapshot()
+    monkeypatch.setattr(rig.classifier, "classify", lambda audio: {
+        "chunk_id": audio["chunk_id"], "predictions": [],
+    })
+    try:
+        rig.capture.emit(chunk(1))
+        assert calculating.wait(2)
+        waiting = controller.get_snapshot()
+        assert waiting.inference_in_progress
+        assert waiting.processed_windows == previous.processed_windows == 1
+        assert waiting.empty_results == previous.empty_results == 0
+        assert waiting.last_inference_ms == previous.last_inference_ms
+        assert waiting.latest_audio["chunk_id"] == waiting.classification["chunk_id"] == "0"
+        assert waiting.spectrum is previous.spectrum
+        assert [event["event_id"] for event in waiting.new_high_alerts] == ["0"]
+    finally:
+        finish.set()
+
+    wait_for(lambda: controller.get_snapshot().processed_windows == 2)
+    finished = controller.get_snapshot()
+    assert not finished.inference_in_progress
+    assert finished.empty_results == 1
+    assert finished.last_inference_ms is not None
+    assert finished.latest_audio["chunk_id"] == finished.classification["chunk_id"] == "1"
+    assert not finished.classification["predictions"]
+    assert finished.spectrum is not previous.spectrum
+    assert finished.latest_triggered_alert
+    assert [event["event_id"] for event in finished.new_high_alerts] == ["0", "1"]
+
+
+def test_session_heartbeat_extends_monitoring_then_stops_and_releases(rig, monkeypatch):
+    controller = rig.controller
+    monkeypatch.setattr(controller, "_session_timeout", 0.4)
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    for _ in range(6):
+        sleep(0.1)
+        controller.heartbeat()
+    assert controller.get_snapshot().status == "running"
+    wait_for(lambda: controller.get_snapshot().status == "stopped")
+    assert rig.capture.stops == 1
+    controller.heartbeat()
+    assert controller.get_snapshot().status == "stopped"
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    assert rig.capture.starts == 2
+
+
+def test_session_timeout_during_model_load_never_opens_capture(rig, monkeypatch):
+    controller = rig.controller
+    monkeypatch.setattr(controller, "_session_timeout", 0.3)
+    rig.classifier.hold_load = Event()
+    controller.start()
+    assert rig.classifier.loading.wait(2)
+    wait_for(lambda: controller.get_snapshot().status == "stopping")
+    controller.heartbeat()
+    assert rig.capture.starts == 0
+    rig.classifier.hold_load.set()
+    wait_for(lambda: controller.get_snapshot().status == "stopped")
+    assert rig.capture.starts == 0
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    assert rig.classifier.loads == 1
+
+
 def test_second_session_cannot_open_microphone(rig):
     controller = rig.controller
     controller.start()
@@ -276,7 +426,7 @@ def test_stop_during_gap_discards_window_before_alert_decision(rig, monkeypatch)
     entered = Event()
     finish = Event()
 
-    def reset_streak(mode, at):
+    def reset_streak():
         entered.set()
         assert finish.wait(3)
 
@@ -548,7 +698,7 @@ def test_cleanup_timeout_closes_store_but_retains_ownership(isolated_microphone,
 
 
 def test_production_requires_classifier_and_store():
-    controller = create_real_controller()
+    controller = RealController(lambda error, gap: CaptureStub(), None, AlertStub(), None, compute_spectrum)
     controller.start()
     snapshot = controller.get_snapshot()
     assert snapshot.status == "error"
@@ -557,7 +707,7 @@ def test_production_requires_classifier_and_store():
 
 
 def test_actual_alert_gap_discards_streak_but_preserves_cooldown():
-    alerts = _AlertEngineAdapter()
+    alerts = AlertEngine()
     origin = datetime(2026, 12, 10, tzinfo=UTC)
 
     def evaluate(index):
@@ -567,10 +717,10 @@ def test_actual_alert_gap_discards_streak_but_preserves_cooldown():
         )
 
     assert not evaluate(0)
-    alerts.break_continuity("general", origin + timedelta(seconds=0.48))
+    alerts.break_continuity()
     assert not evaluate(1)
     assert len(evaluate(2)) == 1
-    alerts.break_continuity("general", origin + timedelta(seconds=1.44))
+    alerts.break_continuity()
     assert not evaluate(3)
     assert not evaluate(4)
 
@@ -592,7 +742,7 @@ def test_actual_audio_and_alert_engine_with_fake_device_classifier_and_store():
 
     streams = []
     store = StoreStub()
-    alerts = _AlertEngineAdapter()
+    alerts = AlertEngine()
     controller = RealController(
         lambda error, gap: AudioCapture(input_sample_rate=16000, on_error=error, stream_factory=Stream),
         ClassifierStub(), alerts, store.open, compute_spectrum,

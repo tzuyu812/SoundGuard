@@ -22,6 +22,7 @@ from soundguard.contracts import (
 )
 
 MonitoringStatus = Literal["stopped", "starting", "running", "stopping", "error"]
+StartupPhase = Literal["initializing", "loading_model", "opening_microphone"]
 Spectrum = tuple[NDArray[np.float32], NDArray[np.float32]]
 STEP_SECONDS = 6
 HISTORY_LIMIT = 100
@@ -48,6 +49,14 @@ class MonitoringSnapshot:
     pending_events: list[AlertEvent] | None = None
     unsaved_events: list[AlertEvent] | None = None
     can_start: bool = True
+    startup_phase: StartupPhase | None = None
+    received_windows: int = 0
+    processed_windows: int = 0
+    empty_results: int = 0
+    last_inference_ms: float | None = None
+    inference_in_progress: bool = False
+    latest_triggered_alert: bool = False
+    new_high_alerts: tuple[AlertEvent, ...] = ()
 
 
 class MonitoringController(Protocol):
@@ -75,11 +84,14 @@ class MockController:
         self._classification: ClassificationResult | None = None
         self._events: list[AlertEvent] = []
         self._suppressed_events = 0
+        self._processed_windows = 0
+        self._latest_triggered_alert = False
 
     def start(self) -> None:
         if self._started_at is None:
             self._started_at = self._clock()
             self._step = -1
+            self._processed_windows = 0
 
     def stop(self) -> None:
         self._started_at = None
@@ -117,6 +129,10 @@ class MockController:
             } if classification else None,
             recent_events=[event.copy() for event in self._events],
             suppressed_events=self._suppressed_events,
+            received_windows=self._processed_windows,
+            processed_windows=self._processed_windows,
+            latest_triggered_alert=self._latest_triggered_alert,
+            new_high_alerts=tuple(event.copy() for event in reversed(self._events) if event["level"] == "high"),
         )
 
     def _publish_step(self, step: int) -> None:
@@ -137,6 +153,8 @@ class MockController:
             values.setflags(write=False)
 
         self._step = step
+        self._processed_windows += 1
+        self._latest_triggered_alert = False
         self._audio = {
             "chunk_id": chunk_id,
             "captured_at": timestamp - timedelta(seconds=WINDOW_SAMPLES / SAMPLE_RATE_HZ),
@@ -175,4 +193,5 @@ class MockController:
             "status": "active",
             "acknowledged_at": None,
         })
+        self._latest_triggered_alert = True
         self._events.sort(key=lambda event: event["detected_at"], reverse=True)

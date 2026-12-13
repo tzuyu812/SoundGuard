@@ -1,13 +1,20 @@
 """以繁體中文呈現監測狀態、警示與訊號。"""
 
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit.components.v1 import declare_component
 
 from soundguard.contracts import AlertEvent
 from soundguard.controller import MonitoringController, MonitoringSnapshot
+
+_alert_announcer = declare_component("alert_announcer", path=str(Path(__file__).with_name("alert_announcer")))
+_ANALYSIS_WIDGET = "sg-analysis"
+_ANALYSIS_PREFERENCE = "sg-analysis-preference"
 
 MODE_NAMES = {"general": "一般", "indoor": "室內", "outdoor": "室外"}
 LABEL_NAMES = {"car_horn": "汽車喇叭", "smoke_alarm": "煙霧警報器", "glass_break": "玻璃破裂"}
@@ -21,6 +28,11 @@ HIGH_ALERT_ACTIONS = {
 STATUS_NAMES = {
     "stopped": "已停止", "starting": "啟動中", "running": "監測中",
     "stopping": "停止中", "error": "監測異常",
+}
+STARTUP_NAMES = {
+    "initializing": "模型初始化中",
+    "loading_model": "模型載入中",
+    "opening_microphone": "麥克風啟動中",
 }
 VIEWS = ("即時監測", "歷史紀錄", "事件統計")
 VIEW_KEY = "sg-view"
@@ -59,6 +71,7 @@ STYLES = """
 .sg-high-alert h3 {color: #fff1f3; padding: 0; margin: .25rem 0 .35rem;}
 .sg-high-alert p {margin: 0 0 .4rem;}
 .sg-alert-meta {color: #f6c0c6;}
+.st-key-sg-announcements {position: absolute; width: 1px; height: 1px;}
 .sg-high-alert-new {animation: sg-new-alert 2s ease-out both;}
 @keyframes sg-new-alert {
     from {box-shadow: 0 0 0 .24rem #f3788060;}
@@ -111,10 +124,22 @@ def render() -> None:
         _show_statistics(snapshot)
     else:
         _live_view()
+        if _ANALYSIS_WIDGET not in st.session_state:
+            st.session_state[_ANALYSIS_WIDGET] = st.session_state.get(_ANALYSIS_PREFERENCE, False)
+        if st.toggle("進階音訊分析", key=_ANALYSIS_WIDGET, on_change=_save_analysis_preference):
+            _render_analysis()
+
+
+def _save_analysis_preference() -> None:
+    # 切頁會移除 Widget 的狀態，偏好另外存在本次 Session。
+    st.session_state[_ANALYSIS_PREFERENCE] = st.session_state[_ANALYSIS_WIDGET]
 
 
 @st.fragment(run_every=0.5)
 def _monitor(controller: MonitoringController) -> None:
+    heartbeat = getattr(controller, "heartbeat", None)
+    if heartbeat is not None:
+        heartbeat()
     # 每次只讀一份快照，警示、圖表與統計使用同一時點的資料。
     snapshot = controller.get_snapshot()
     previous = st.session_state.get(SNAPSHOT_KEY)
@@ -126,11 +151,17 @@ def _monitor(controller: MonitoringController) -> None:
         and (previous.recent_events != snapshot.recent_events or previous.pending_events != snapshot.pending_events)
     ):
         st.rerun()
+    # 固定位置在變動的警告區之前，避免錯誤訊息增減時重建播報區。
+    with st.container(key="sg-announcements"):
+        _announce_high_alerts(snapshot)
     with st.container(border=True, key="sg-controls"):
         status, mode, actions = st.columns([1, 1.5, 1.4], vertical_alignment="center")
         with status:
             label = "模擬監測狀態" if snapshot.pending_events is None else "監測狀態"
-            st.metric(label, STATUS_NAMES[snapshot.status])
+            status_name = STATUS_NAMES[snapshot.status]
+            if snapshot.status == "starting" and snapshot.startup_phase:
+                status_name = STARTUP_NAMES[snapshot.startup_phase]
+            st.metric(label, status_name)
         with mode:
             st.radio(
                 "監測情境", list(MODE_NAMES), format_func=MODE_NAMES.__getitem__,
@@ -161,14 +192,58 @@ def _monitor(controller: MonitoringController) -> None:
     _show_alerts(snapshot, controller)
 
 
+def _announce_high_alerts(snapshot: MonitoringSnapshot) -> None:
+    if "sg-announcer-session" not in st.session_state:
+        st.session_state["sg-announcer-session"] = uuid4().hex
+    _alert_announcer(
+        session=st.session_state["sg-announcer-session"],
+        alerts=[
+            {"id": event["event_id"],
+             "text": f"高危險警示：{LABEL_NAMES[event['label_id']]}。{HIGH_ALERT_ACTIONS[event['label_id']]}"}
+            for event in snapshot.new_high_alerts
+        ],
+        key="sg-alert-announcer",
+    )
+
+
 @st.fragment(run_every=0.5)
 def _live_view() -> None:
-    # 只在選取即時監測時更新分類與圖表。
+    # 不依賴圖表，分類可以跟警示同速更新。
     snapshot: MonitoringSnapshot = st.session_state[SNAPSHOT_KEY]
     _show_classification(snapshot)
-    with st.expander("進階音訊分析"):
-        st.caption("波形看聲音隨時間的強弱，頻譜看聲音主要集中在哪些頻率。兩張圖使用同一段音訊。")
-        _show_signals(snapshot)
+    with st.expander("監測診斷"):
+        elapsed = "—" if snapshot.last_inference_ms is None else f"{snapshot.last_inference_ms:.1f} ms"
+        st.caption(
+            f"收到視窗 {snapshot.received_windows} · 已處理 {snapshot.processed_windows} · "
+            f"空結果 {snapshot.empty_results} · 最近推論 {elapsed}"
+        )
+        st.caption(f"原始音訊區塊遺失 {snapshot.dropped_blocks} · 推論視窗遺失 {snapshot.dropped_windows}")
+        if snapshot.pending_events is not None:
+            st.caption("原始區塊計數來自 A 的佇列；PortAudio overflow 請參考終端警告。")
+
+
+def _render_analysis() -> None:
+    st.caption("波形看聲音隨時間的強弱，頻譜看聲音主要集中在哪些頻率。兩張圖使用同一段音訊。")
+    plot_area = st.empty()
+    plot_area.caption("收到完整音訊後顯示波形與頻譜。")
+    last_window = None
+
+    @st.fragment(run_every=1.0)
+    def refresh_charts() -> None:
+        nonlocal last_window
+        snapshot: MonitoringSnapshot = st.session_state[SNAPSHOT_KEY]
+        window_id = snapshot.latest_audio["chunk_id"] if snapshot.latest_audio else None
+        if window_id == last_window:
+            return
+        last_window = window_id
+        # 固定位置保留上一張圖，直到新視窗到達或監測停止。
+        if window_id is None:
+            plot_area.caption("收到完整音訊後顯示波形與頻譜。")
+        else:
+            with plot_area.container():
+                _show_signals(snapshot)
+
+    refresh_charts()
 
 
 def _show_alerts(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:
@@ -248,11 +323,25 @@ def _show_high_alert(event: AlertEvent, label: str, detail: str, running: bool) 
 
 def _show_classification(snapshot: MonitoringSnapshot) -> None:
     st.subheader("聲音辨識結果")
-    if snapshot.classification and snapshot.classification["predictions"]:
-        for item in snapshot.classification["predictions"]:
-            st.progress(item["score"], text=f"{LABEL_NAMES[item['label_id']]} · 分類分數 {item['score']:.2f}")
-    else:
-        st.caption("目前沒有即時分類結果。")
+    if snapshot.status != "running":
+        st.caption("監測開始後顯示即時分類結果。")
+        return
+    if snapshot.classification is None:
+        if snapshot.received_windows:
+            st.caption("已收到完整音訊視窗，等待推論結果。")
+        else:
+            st.caption("等待第一個完整音訊視窗。")
+        return
+    if snapshot.inference_in_progress:
+        st.caption("下一個視窗正在推論，以下顯示上一筆結果。")
+    predictions = snapshot.classification["predictions"]
+    if not predictions:
+        st.caption("最近一筆推論已完成，沒有辨識到目標聲音。")
+        return
+    for item in predictions:
+        st.progress(item["score"], text=f"{LABEL_NAMES[item['label_id']]} · 分類分數 {item['score']:.2f}")
+    if not snapshot.latest_triggered_alert:
+        st.caption("已取得辨識結果，這個視窗尚未觸發新警示。")
 
 
 def _show_signals(snapshot: MonitoringSnapshot) -> None:
@@ -264,9 +353,12 @@ def _show_signals(snapshot: MonitoringSnapshot) -> None:
             st.caption("開始監測後顯示音訊波形。")
         else:
             samples = audio["samples"]
-            indices = np.arange(0, samples.size, 4)
-            _plot(indices / audio["sample_rate_hz"], samples[indices], "時間（秒）", "相對振幅", "waveform")
-            st.caption(f"音訊視窗 {samples.size / audio['sample_rate_hz']:.3f} 秒 · 峰值 {np.abs(samples).max():.2f}")
+            indices = _bucket_indices(samples, 256, extrema=True)
+            seconds = indices.astype(np.float32) / audio["sample_rate_hz"]
+            _plot(seconds, samples[indices], "時間（秒）", "相對振幅", "waveform")
+            peak = float(np.abs(samples).max())
+            rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+            st.caption(f"音訊視窗 {samples.size / audio['sample_rate_hz']:.3f} 秒 · 峰值 {_amplitude(peak)} · RMS {_amplitude(rms)}")
 
     with spectrum:
         st.markdown("#### 音訊頻譜")
@@ -274,8 +366,30 @@ def _show_signals(snapshot: MonitoringSnapshot) -> None:
             st.caption("開始監測後顯示音訊頻譜。")
         else:
             frequencies, amplitudes = snapshot.spectrum
-            _plot(frequencies, amplitudes, "頻率（Hz）", "線性振幅", "spectrum")
+            indices = _bucket_indices(amplitudes, 510)
+            indices = np.unique(np.r_[0, indices, amplitudes.size - 1])
+            _plot(frequencies[indices], amplitudes[indices], "頻率（Hz）", "線性振幅", "spectrum")
             st.caption(f"主要頻率約 {frequencies[int(np.argmax(amplitudes))]:.0f} Hz")
+
+
+def _bucket_indices(values: np.ndarray, buckets: int, *, extrema: bool = False) -> np.ndarray:
+    # 波形保留每小段的正負峰，頻譜則保留每一頻帶的最高峰。
+    if values.size <= buckets:
+        return np.arange(values.size)
+    width = (values.size + buckets - 1) // buckets
+    padded = np.pad(values, (0, (-values.size) % width), mode="edge").reshape(-1, width)
+    starts = np.arange(padded.shape[0]) * width
+    maxima = starts + padded.argmax(axis=1)
+    if extrema:
+        minima = starts + padded.argmin(axis=1)
+        maxima = np.sort(np.column_stack((minima, maxima)), axis=1).ravel()
+    return np.minimum(maxima, values.size - 1)
+
+
+def _amplitude(value: float) -> str:
+    if 0 < value < 0.001:
+        return f"{value * 1_000_000:.3g} μ"
+    return f"{value:.3g}"
 
 
 def _plot(x: np.ndarray, y: np.ndarray, x_label: str, y_label: str, key: str) -> None:
@@ -302,7 +416,13 @@ def _show_statistics(snapshot: MonitoringSnapshot) -> None:
         st.caption("尚無模擬事件。" if mock else "尚無已儲存事件。")
         return
 
-    counts = [sum(event["label_id"] == label for event in events) for label in LABEL_NAMES]
+    if mock:
+        counts = [sum(event["label_id"] == label for event in events) for label in LABEL_NAMES]
+    else:
+        from soundguard.analytics import summarize
+
+        summary = summarize(events).set_index("label_id")
+        counts = [int(summary.at[label, "count"]) for label in LABEL_NAMES]
     figure = go.Figure(go.Bar(
         x=list(LABEL_NAMES.values()), y=counts, text=counts,
         textposition="auto", marker_color="#198c79",
