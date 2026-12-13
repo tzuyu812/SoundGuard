@@ -49,7 +49,7 @@ E 負責 `events` 表。鍵值和欄名與 `AlertEvent` 對應。
 | B | D 在背景呼叫 `SoundClassifier.load_model()`、`classify(chunk)`。同一控制器停止再開始時沿用模型。指定 `SOUNDGUARD_YAMNET_MODEL_DIR` 可直接使用本機 SavedModel。 |
 | C | `AlertEngine.evaluate(result, mode, detected_at)` 回傳零或多筆新事件。D 在斷點呼叫 `AlertEngine.break_continuity()` 清除連擊，保留冷卻及既有事件。正式模式以 E 回傳的已提交資料為確認依據。 |
 | D | `render() -> None` 由 `app.py` 呼叫。畫面送出操作並讀取下文的監測快照，可先以提供同一組介面的 Mock 開發。 |
-| E | D 的 `SQLiteEventStore` 將同一資料庫路徑傳給 `save_event`、`get_event`、`list_events`、`list_unacknowledged` 及 `acknowledge_event`。E 負責逐次開關連線與提交交易。歷史顯示最近 100 筆、待確認事件另外查詢，類別統計由 E 的 `summarize(events)` 整理。 |
+| E | D 的 `SQLiteEventStore` 將同一資料庫路徑傳給 `save_event`、`get_event`、`load_event_snapshot` 及 `acknowledge_event`。E 負責連線與交易。歷史顯示最近 100 筆，待確認清單保留所有未確認事件，類別統計由 E 的 `summarize(events)` 整理。 |
 
 A、B、C、E 透過契約交換資料，依序為 A → B → C → E。應用入口負責接線，各功能模組只匯入必要的共用型別，避免彼此循環匯入。
 
@@ -87,7 +87,7 @@ D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新監測�
 
 推論期間以 `inference_in_progress` 表示正在處理。新視窗的音訊、頻譜、分類、警示及完成診斷一併發布。新偵測的高危險事件另由 UI 依事件 ID 播報，SQLite 歷史刷新不會重新播報。
 
-待 E 提供單一 SQLite 讀取交易的查詢後，D 會從 `SQLiteEventStore` 接入，並由 `RealController._reload_history()` 一次發布查詢結果。建議介面為 `read_history_snapshot(limit: int) -> tuple[list[AlertEvent], list[AlertEvent]]`，第一項是最近 `limit` 筆事件，第二項是完整待確認清單。目前兩項仍是分開讀取。
+背景刷新呼叫 `SQLiteEventStore.load_event_snapshot(limit)`，由 E 的 `events.load_event_snapshot(limit, db_path=...)` 在同一 SQLite 讀取交易取得 `history` 與 `unacknowledged`。D 一次發布兩份清單。其他 Session 若在讀取期間確認事件，本次兩份清單仍會反映同一時間點，下一次刷新可看到新的確認狀態。
 
 快照各欄對應同一時點，已發佈的資料由 UI 唯讀使用。發生模型、音訊裝置或資料庫的致命錯誤時，停止背景工作並釋放資源，保留錯誤狀態供 UI 顯示，直到使用者重新啟動。佇列容量以原始音訊區塊數設定。A 與整合者在確認 callback 區塊長度後決定上限，並於 12/13 整合時實測延遲及溢位。
 

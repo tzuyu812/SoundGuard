@@ -54,8 +54,7 @@ class AlertProcessor(Protocol):
 class EventStore(Protocol):
     def save_event(self, event: AlertEvent) -> None: ...
     def get_event(self, event_id: str) -> AlertEvent | None: ...
-    def list_events(self, limit: int) -> list[AlertEvent]: ...
-    def list_unacknowledged(self) -> list[AlertEvent]: ...
+    def load_event_snapshot(self, limit: int) -> events.EventSnapshot: ...
     def acknowledge(self, event_id: str, at: datetime) -> AlertEvent | None: ...
 
 
@@ -545,8 +544,9 @@ class RealController:
         )
 
     def _reload_history(self, store: EventStore) -> None:
-        recent = [event.copy() for event in store.list_events(HISTORY_LIMIT)]
-        pending = [event.copy() for event in store.list_unacknowledged()]
+        snapshot = store.load_event_snapshot(HISTORY_LIMIT)
+        recent = [event.copy() for event in snapshot["history"]]
+        pending = [event.copy() for event in snapshot["unacknowledged"]]
         with self._condition:
             self._update(recent_events=recent, pending_events=pending)
 
@@ -585,11 +585,8 @@ class SQLiteEventStore:
     def get_event(self, event_id: str) -> AlertEvent | None:
         return events.get_event(event_id, db_path=self._db_path)
 
-    def list_events(self, limit: int) -> list[AlertEvent]:
-        return events.list_events(limit, db_path=self._db_path)
-
-    def list_unacknowledged(self) -> list[AlertEvent]:
-        return events.list_unacknowledged(db_path=self._db_path)
+    def load_event_snapshot(self, limit: int) -> events.EventSnapshot:
+        return events.load_event_snapshot(limit, db_path=self._db_path)
 
     def acknowledge(self, event_id: str, at: datetime) -> AlertEvent | None:
         return events.acknowledge_event(event_id, at, db_path=self._db_path)

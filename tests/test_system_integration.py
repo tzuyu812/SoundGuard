@@ -1,8 +1,11 @@
 """用本機模型、合成音訊及暫存 SQLite 驗證正式接線。"""
 
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from os import getenv
 from pathlib import Path
+import sqlite3
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,8 +14,64 @@ import pytest
 from soundguard import audio, events
 from soundguard.classifier import SoundClassifier
 from soundguard.contracts import HOP_SAMPLES, SAMPLE_RATE_HZ, WINDOW_SAMPLES
-from soundguard.real_controller import create_real_controller
+from soundguard.real_controller import SQLiteEventStore, create_real_controller
+from tests.fixtures import mock_alert_event
 from tests.test_real_controller import wait_for
+
+
+def test_history_refresh_stays_consistent_during_concurrent_confirmation(tmp_path, monkeypatch):
+    database = tmp_path / "soundguard.sqlite3"
+    event = mock_alert_event()
+    event_id = event["event_id"]
+    events.save_event(event, db_path=database)
+    with closing(sqlite3.connect(database)) as connection:
+        # 只在測試啟用 WAL，讓另一條連線能在讀取交易中途提交。
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+    first_read = Event()
+    resume_read = Event()
+    read_transaction = events._read_transaction
+
+    class PausedRead:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, sql, *args):
+            cursor = self.connection.execute(sql, *args)
+            if not first_read.is_set():
+                first_read.set()
+                assert resume_read.wait(5), "並行確認未完成"
+            return cursor
+
+    @contextmanager
+    def pause_between_queries(db_path):
+        with read_transaction(db_path) as connection:
+            yield PausedRead(connection)
+
+    monkeypatch.setattr(events, "_read_transaction", pause_between_queries)
+    controller = create_real_controller(db_path=database)
+    try:
+        controller.refresh_history()
+        assert first_read.wait(5), controller.get_snapshot().error
+        # 另一個 Session 經正式 Adapter 確認，原本的讀取交易仍未結束。
+        confirmed = SQLiteEventStore(database).acknowledge(
+            event_id, event["detected_at"] + timedelta(seconds=1)
+        )
+        assert confirmed["status"] == "acknowledged"
+        before_publish = controller.get_snapshot()
+        assert before_publish.recent_events == before_publish.pending_events == []
+    finally:
+        resume_read.set()
+
+    wait_for(lambda: bool(controller.get_snapshot().recent_events))
+    original = controller.get_snapshot()
+    assert original.recent_events == original.pending_events == [event]
+
+    controller.refresh_history()
+    wait_for(lambda: controller.get_snapshot().recent_events == [confirmed])
+    refreshed = controller.get_snapshot()
+    assert refreshed.pending_events == []
+    assert refreshed.new_high_alerts == ()
 
 
 def test_real_pipeline_with_local_yamnet_and_sqlite(tmp_path, monkeypatch):

@@ -97,12 +97,16 @@ class StoreStub:
             raise OSError("磁碟寫入失敗")
         self.records.setdefault(event["event_id"], event.copy())
 
-    def list_events(self, limit):
+    def load_event_snapshot(self, limit):
         assert self.owner is current_thread()
-        return sorted(self.records.values(), key=lambda event: event["detected_at"], reverse=True)[:limit]
-
-    def list_unacknowledged(self):
-        return [event for event in self.list_events(len(self.records)) if event["status"] == "active"]
+        ordered = sorted(
+            (event.copy() for event in self.records.values()),
+            key=lambda event: (event["detected_at"], event["event_id"]), reverse=True,
+        )
+        return {
+            "history": ordered[:limit],
+            "unacknowledged": [event for event in ordered if event["status"] == "active"],
+        }
 
     def get_event(self, event_id):
         assert self.owner is current_thread()
