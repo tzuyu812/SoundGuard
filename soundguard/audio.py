@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import inspect
 import logging
 import math
 import os
@@ -57,6 +58,30 @@ _WINDOWS_HOSTAPI_PRIORITY: tuple[str, ...] = (
     "mme",
     "wdm-ks",
 )
+
+# Host APIs where PortAudio blocking read is unsupported or unstable and
+# auto capture_mode must select callback mode instead.
+_CALLBACK_ONLY_HOSTAPI_TOKENS: tuple[str, ...] = (
+    "directsound",
+    "wdm-ks",
+)
+
+
+def _call_stream_method_strict(stream: Any, method_name: str) -> None:
+    """Call stream.stop()/abort()/close() with ignore_errors=False when supported."""
+    method = getattr(stream, method_name)
+    try:
+        params = inspect.signature(method).parameters
+        supports_ignore_errors = "ignore_errors" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_ignore_errors = False
+
+    if supports_ignore_errors:
+        method(ignore_errors=False)
+    else:
+        method()
 
 _SOXR_QUALITY_MAP: dict[str, str] = {
     "soxr_qq": "QQ",
@@ -1056,7 +1081,11 @@ class AudioCapture:
         reader_dead = self._reader is None or not self._reader.is_alive()
         return worker_dead and reader_dead
 
-    def _build_release_result_locked(self) -> ReleaseResult:
+    def _build_release_result_locked(
+        self,
+        *,
+        timeout_error: Exception | None = None,
+    ) -> ReleaseResult:
         dropped = (
             self._queue.dropped_blocks
             if self._queue is not None
@@ -1068,12 +1097,21 @@ class AudioCapture:
             else self._last_input_overflows
         )
         worker_stopped = self._threads_stopped_locked()
-        stream_closed = self._stream_closed_confirmed and self._stream is None and not self._stream_releasing
+        stream_closed = (
+            self._stream_closed_confirmed
+            and self._stream is None
+            and not self._stream_releasing
+        )
         released = (
             self._state == "stopped"
             and stream_closed
             and worker_stopped
             and self._stream_close_error is None
+        )
+        error = (
+            self._stream_close_error
+            if self._stream_close_error is not None
+            else timeout_error
         )
         return ReleaseResult(
             released=released,
@@ -1082,7 +1120,7 @@ class AudioCapture:
             state=self._state,
             dropped_blocks=dropped,
             input_overflows=overflows,
-            error=self._stream_close_error,
+            error=error,
         )
 
     def _reconcile_stopped_locked(self) -> None:
@@ -1194,10 +1232,30 @@ class AudioCapture:
         with self._lock:
             return self._active_capture_mode
 
-    def _effective_capture_mode(self) -> Literal["read", "callback"]:
+    def _effective_capture_mode(
+        self,
+        hostapi_name: str | None = None,
+    ) -> Literal["read", "callback"]:
         if self._requested_capture_mode == "auto":
-            return "read" if self._stream_factory is None else "callback"
+            if self._stream_factory is not None:
+                return "callback"
+            if hostapi_name:
+                lower = hostapi_name.lower()
+                if any(token in lower for token in _CALLBACK_ONLY_HOSTAPI_TOKENS):
+                    return "callback"
+            return "read"
         return self._requested_capture_mode
+
+    def _select_mode_for_device(
+        self,
+        device_info: dict[str, Any] | None,
+    ) -> Literal["read", "callback"]:
+        hostapi_name = (
+            str(device_info.get("hostapi_name", ""))
+            if device_info is not None
+            else (self._hostapi or "")
+        )
+        return self._effective_capture_mode(hostapi_name or None)
 
     def _open_and_start_stream(
         self,
@@ -1276,10 +1334,20 @@ class AudioCapture:
             )
 
         stream = stream_factory(**stream_kwargs)
+        stream_started = False
         try:
             stream.start()
+            stream_started = True
+            actual_latency_raw = getattr(stream, "latency", None)
+            actual_latency = (
+                float(actual_latency_raw)
+                if isinstance(actual_latency_raw, (int, float))
+                and not isinstance(actual_latency_raw, bool)
+                and math.isfinite(float(actual_latency_raw))
+                else None
+            )
         except Exception as start_exc:
-            rollback_error = self._close_stream_strict(stream, started=False)
+            rollback_error = self._close_stream_strict(stream, started=stream_started)
             if rollback_error is not None:
                 raise _StreamStartRollbackError(
                     original=start_exc,
@@ -1287,14 +1355,6 @@ class AudioCapture:
                 ) from start_exc
             raise
 
-        actual_latency_raw = getattr(stream, "latency", None)
-        actual_latency = (
-            float(actual_latency_raw)
-            if isinstance(actual_latency_raw, (int, float))
-            and not isinstance(actual_latency_raw, bool)
-            and math.isfinite(float(actual_latency_raw))
-            else None
-        )
         return stream, sample_rate, channels, read_or_blocksize, actual_latency
 
     @staticmethod
@@ -1302,17 +1362,135 @@ class AudioCapture:
         close_error: Exception | None = None
         if started:
             try:
-                stream.stop()
+                _call_stream_method_strict(stream, "stop")
             except Exception as exc:
                 close_error = exc
                 logger.warning("Error stopping audio stream: %s", exc)
         try:
-            stream.close()
+            _call_stream_method_strict(stream, "close")
         except Exception as exc:
             if close_error is None:
                 close_error = exc
             logger.warning("Error closing audio stream: %s", exc)
         return close_error
+
+    def _release_stream_sync(
+        self,
+        *,
+        stream: Any | None,
+        raw_queue: _BoundedLatestQueue | None,
+        reader: threading.Thread | None,
+        deadline: float,
+    ) -> None:
+        close_error: Exception | None = None
+        stream_closed = True
+        try:
+            reader_alive = False
+            aborted_ok = False
+            if reader is not None and reader is not threading.current_thread():
+                # Reserve a small margin before the caller's stop_timeout deadline
+                # so non-hanging abort() + reader timeout finalizes state cleanly
+                # before stop() returns.
+                join_margin = min(0.015, self._stop_timeout * 0.2)
+                reader_deadline = max(time.monotonic(), deadline - join_margin)
+                # Let the reader finish its current short read() cleanly to avoid
+                # racing Pa_ReadStream against Pa_StopStream/Pa_CloseStream.
+                remaining = max(0.0, reader_deadline - time.monotonic())
+                grace = min(0.5, remaining * 0.5)
+                if grace > 0:
+                    reader.join(timeout=grace)
+                if reader.is_alive():
+                    abort_started_at = time.monotonic()
+                    if stream is not None:
+                        try:
+                            if hasattr(stream, "abort"):
+                                _call_stream_method_strict(stream, "abort")
+                            else:
+                                _call_stream_method_strict(stream, "stop")
+                            aborted_ok = True
+                        except Exception as exc:
+                            close_error = exc
+                            logger.warning("Error aborting audio stream: %s", exc)
+                    abort_finished_at = time.monotonic()
+                    remaining = max(0.0, reader_deadline - abort_finished_at)
+                    if (
+                        remaining <= 0
+                        and abort_finished_at > deadline
+                        and abort_started_at < deadline
+                    ):
+                        # Native abort() itself overran the caller's deadline; give
+                        # the reader a brief window to unwind now that abort() returned.
+                        remaining = min(0.2, self._stop_timeout)
+                    if remaining > 0:
+                        reader.join(timeout=remaining)
+                reader_alive = reader.is_alive()
+
+            if reader_alive:
+                stream_closed = False
+                if close_error is None:
+                    close_error = TimeoutError(
+                        "Audio reader thread did not exit before stream release timeout."
+                    )
+                logger.warning(
+                    "Skipping stream.close() because audio reader thread is still active."
+                )
+            elif stream is not None:
+                err = self._close_stream_strict(stream, started=not aborted_ok)
+                if err is not None:
+                    if close_error is None:
+                        close_error = err
+                    stream_closed = False
+                elif close_error is not None:
+                    stream_closed = False
+
+            if raw_queue is not None:
+                with self._lock:
+                    self._last_dropped_blocks = max(
+                        self._last_dropped_blocks, raw_queue.dropped_blocks
+                    )
+                    self._last_input_overflows = max(
+                        self._last_input_overflows, raw_queue.input_overflows
+                    )
+                raw_queue.close()
+        finally:
+            with self._lock:
+                if reader is not None and self._reader is reader and not reader.is_alive():
+                    self._reader = None
+                self._stream_closed_confirmed = stream_closed
+                self._stream_close_error = close_error
+                self._stream_releasing = False
+                self._reconcile_stopped_locked()
+                self._state_cond.notify_all()
+
+    def _spawn_stream_release(
+        self,
+        *,
+        stream: Any | None,
+        raw_queue: _BoundedLatestQueue | None,
+        reader: threading.Thread | None,
+        deadline: float,
+    ) -> None:
+        release_thread = threading.Thread(
+            target=self._release_stream_sync,
+            kwargs={
+                "stream": stream,
+                "raw_queue": raw_queue,
+                "reader": reader,
+                "deadline": deadline,
+            },
+            name="soundguard-audio-release",
+            daemon=True,
+        )
+        try:
+            release_thread.start()
+        except Exception:
+            # Fallback if OS thread creation fails; release synchronously.
+            self._release_stream_sync(
+                stream=stream,
+                raw_queue=raw_queue,
+                reader=reader,
+                deadline=deadline,
+            )
 
     def start(
         self,
@@ -1346,7 +1524,6 @@ class AudioCapture:
             self._state = "starting"
             self._stream_closed_confirmed = False
             self._stream_close_error = None
-            mode = self._effective_capture_mode()
 
             try:
                 resolved_device: int | str | None = self._device
@@ -1359,6 +1536,7 @@ class AudioCapture:
                         hostapi=self._hostapi,
                     )
 
+                mode = self._select_mode_for_device(device_info)
                 raw_queue = _BoundedLatestQueue(self._queue_maxsize)
                 stop_event = threading.Event()
 
@@ -1391,6 +1569,7 @@ class AudioCapture:
                         hostapi=None,
                         prefer_wasapi_on_windows=False,
                     )
+                    mode = self._select_mode_for_device(device_info)
                     (
                         stream,
                         sample_rate,
@@ -1466,42 +1645,14 @@ class AudioCapture:
                         f"{actual_latency:.4f}s" if actual_latency is not None else "n/a",
                     )
                 except Exception as start_exc:
+                    rollback_deadline = time.monotonic() + self._stop_timeout
                     stop_event.set()
                     raw_queue.close()
 
-                    rollback_error: Exception | None = None
-                    reader_stopped = True
-                    if reader_started and reader is not None:
-                        reader.join(timeout=min(0.5, self._stop_timeout))
-                        if reader.is_alive():
-                            try:
-                                if hasattr(stream, "abort"):
-                                    stream.abort()
-                                else:
-                                    stream.stop()
-                            except Exception as exc:
-                                rollback_error = exc
-                            reader.join(timeout=min(1.0, self._stop_timeout))
-                            reader_stopped = not reader.is_alive()
-
-                    if reader_stopped:
-                        close_err = self._close_stream_strict(stream, started=True)
-                        if close_err is not None and rollback_error is None:
-                            rollback_error = close_err
-                    elif rollback_error is None:
-                        rollback_error = TimeoutError(
-                            "Audio reader thread did not stop during start rollback."
-                        )
-
-                    worker_stopped = True
-                    if worker_started and worker is not None:
-                        worker.join(timeout=min(1.0, self._stop_timeout))
-                        worker_stopped = not worker.is_alive()
-
                     self._stream = None
                     self._queue = None
-                    self._worker = None if worker_stopped else worker
-                    self._reader = None if reader_stopped else reader
+                    self._worker = worker if worker_started else None
+                    self._reader = reader if reader_started else None
                     self._active_sample_rate = None
                     self._active_channels = None
                     self._active_blocksize = None
@@ -1510,29 +1661,62 @@ class AudioCapture:
                     self._active_hostapi_name = None
                     self._active_latency = None
                     self._active_capture_mode = None
+                    self._state = "stopping"
+                    self._stream_releasing = True
+                    self._stream_closed_confirmed = False
+                    self._stream_close_error = None
 
-                    if rollback_error is not None or not (worker_stopped and reader_stopped):
-                        self._stream_closed_confirmed = rollback_error is None and reader_stopped
-                        self._stream_close_error = rollback_error
-                        self._state = (
-                            "release_failed"
-                            if (worker_stopped and reader_stopped)
-                            else "stopping"
+                    release_thread = threading.Thread(
+                        target=self._release_stream_sync,
+                        kwargs={
+                            "stream": stream,
+                            "raw_queue": raw_queue,
+                            "reader": reader if reader_started else None,
+                            "deadline": rollback_deadline,
+                        },
+                        name="soundguard-audio-release",
+                        daemon=True,
+                    )
+                    try:
+                        release_thread.start()
+                    except Exception:
+                        close_err = self._close_stream_strict(stream, started=True)
+                        self._stream_closed_confirmed = close_err is None
+                        self._stream_close_error = close_err
+                        self._stream_releasing = False
+
+                    self._reconcile_stopped_locked()
+                    while self._stream_releasing or not self._threads_stopped_locked():
+                        remaining = rollback_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._state_cond.wait(timeout=remaining)
+                        self._reconcile_stopped_locked()
+
+                    self._reconcile_stopped_locked()
+                    if self._state == "stopped":
+                        raise
+
+                    timeout_err: Exception | None = None
+                    if self._state == "stopping" and self._stream_close_error is None:
+                        timeout_err = TimeoutError(
+                            "Timed out waiting for audio stream release during start rollback."
                         )
-                        release_result = self._build_release_result_locked()
-                        self._last_release_result = release_result
-                        self._state_cond.notify_all()
-                        detail = (
-                            str(rollback_error)
-                            if rollback_error is not None
-                            else "background thread still alive"
-                        )
-                        raise AudioDeviceReleaseError(
-                            f"AudioCapture failed to start ({start_exc}) and could not "
-                            f"confirm stream release ({detail}).",
-                            release_result=release_result,
-                        ) from start_exc
-                    raise
+                    release_result = self._build_release_result_locked(
+                        timeout_error=timeout_err
+                    )
+                    self._last_release_result = release_result
+                    self._state_cond.notify_all()
+                    detail = (
+                        str(release_result.error)
+                        if release_result.error is not None
+                        else "background thread still alive"
+                    )
+                    raise AudioDeviceReleaseError(
+                        f"AudioCapture failed to start ({start_exc}) and could not "
+                        f"confirm stream release ({detail}).",
+                        release_result=release_result,
+                    ) from start_exc
             except AudioDeviceReleaseError:
                 raise
             except _StreamStartRollbackError as exc:
@@ -1614,66 +1798,22 @@ class AudioCapture:
         stop_event.set()
 
         if owns_stream_release:
-            close_error: Exception | None = None
-            stream_closed = True
-            try:
-                reader_alive = False
-                if reader is not None and reader is not threading.current_thread():
-                    # Let the reader finish its current short read() cleanly to avoid
-                    # racing Pa_ReadStream against Pa_StopStream/Pa_CloseStream.
-                    remaining = max(0.0, deadline - time.monotonic())
-                    grace = min(0.5, remaining * 0.5)
-                    if grace > 0:
-                        reader.join(timeout=grace)
-                    if reader.is_alive():
-                        if stream is not None:
-                            try:
-                                if hasattr(stream, "abort"):
-                                    stream.abort()
-                                else:
-                                    stream.stop()
-                            except Exception as exc:
-                                close_error = exc
-                                logger.warning("Error aborting audio stream: %s", exc)
-                        remaining = max(0.0, deadline - time.monotonic())
-                        if remaining > 0:
-                            reader.join(timeout=remaining)
-                    reader_alive = reader.is_alive()
-
-                if reader_alive:
-                    stream_closed = False
-                    if close_error is None:
-                        close_error = TimeoutError(
-                            "Audio reader thread did not exit before stream release timeout."
-                        )
-                    logger.warning(
-                        "Skipping stream.close() because audio reader thread is still active."
-                    )
-                elif stream is not None:
-                    err = self._close_stream_strict(stream, started=True)
-                    if err is not None:
-                        if close_error is None:
-                            close_error = err
-                        stream_closed = False
-
-                if raw_queue is not None:
-                    with self._lock:
-                        self._last_dropped_blocks = max(
-                            self._last_dropped_blocks, raw_queue.dropped_blocks
-                        )
-                        self._last_input_overflows = max(
-                            self._last_input_overflows, raw_queue.input_overflows
-                        )
-                    raw_queue.close()
-            finally:
-                with self._lock:
-                    if reader is not None and self._reader is reader and not reader.is_alive():
-                        self._reader = None
-                    self._stream_closed_confirmed = stream_closed
-                    self._stream_close_error = close_error
-                    self._stream_releasing = False
-                    self._reconcile_stopped_locked()
-                    self._state_cond.notify_all()
+            if raw_queue is not None:
+                raw_queue.close()
+            self._spawn_stream_release(
+                stream=stream,
+                raw_queue=raw_queue,
+                reader=reader,
+                deadline=deadline,
+            )
+            with self._lock:
+                while self._stream_releasing:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._state_cond.wait(timeout=remaining)
+                reader = self._reader
+                worker = self._worker
 
         if reader is not None and reader is not threading.current_thread() and reader.is_alive():
             remaining = max(0.0, deadline - time.monotonic())
@@ -1691,7 +1831,20 @@ class AudioCapture:
             if worker is not None and self._worker is worker and not worker.is_alive():
                 self._worker = None
             self._reconcile_stopped_locked()
-            result = self._build_release_result_locked()
+            timeout_error: Exception | None = None
+            if self._state == "stopping" and self._stream_close_error is None:
+                if self._stream_releasing:
+                    timeout_error = TimeoutError(
+                        "Timed out waiting for audio stream release."
+                    )
+                elif (
+                    worker is not threading.current_thread()
+                    and reader is not threading.current_thread()
+                ):
+                    timeout_error = TimeoutError(
+                        "Timed out waiting for audio capture threads to stop."
+                    )
+            result = self._build_release_result_locked(timeout_error=timeout_error)
             self._last_release_result = result
             still_stopping = self._state == "stopping"
 
@@ -2041,6 +2194,9 @@ def diagnose_audio_inputs(
                     cap.start(_on_chunk)
                     time.sleep(duration_s)
                     release = cap.stop()
+                    all_errors = list(errors)
+                    if release.error is not None:
+                        all_errors.append(str(release.error))
                     row.update(
                         {
                             "hostapi": cap.active_hostapi_name or row["hostapi"],
@@ -2053,11 +2209,14 @@ def diagnose_audio_inputs(
                             "input_overflows": release.input_overflows,
                             "dropped_blocks": release.dropped_blocks,
                             "released": release.released,
-                            "error": "; ".join(errors) if errors else None,
+                            "error": "; ".join(all_errors) if all_errors else None,
                         }
                     )
                 except Exception as exc:
                     release = cap.stop()
+                    all_errors = [str(exc)]
+                    if release.error is not None and str(release.error) != str(exc):
+                        all_errors.append(str(release.error))
                     row.update(
                         {
                             "actual_sr": None,
@@ -2068,7 +2227,7 @@ def diagnose_audio_inputs(
                             "input_overflows": release.input_overflows,
                             "dropped_blocks": release.dropped_blocks,
                             "released": release.released,
-                            "error": str(exc),
+                            "error": "; ".join(all_errors),
                         }
                     )
                 finally:
@@ -2077,6 +2236,25 @@ def diagnose_audio_inputs(
                         t.join(timeout=1.0)
                 trials.append(row)
     return trials
+
+
+def _sanitize_for_stream(text: str, stream: Any) -> str:
+    """Ensure text can be encoded by stream's encoding (e.g. Windows cp950)."""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        return text.encode(encoding, errors="replace").decode(
+            encoding, errors="replace"
+        )
+    except LookupError:
+        return text.encode("ascii", errors="replace").decode("ascii")
+
+
+def _safe_print(text: str, *, stream: Any | None = None) -> None:
+    out = sys.stdout if stream is None else stream
+    print(_sanitize_for_stream(text, out), file=out)
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
@@ -2122,10 +2300,10 @@ def _cli_main(argv: list[str] | None = None) -> int:
     if args.list_devices or not args.diagnose:
         devices = list_input_devices(hostapi=args.hostapi)
         if not devices:
-            print("No matching input devices found.")
+            _safe_print("No matching input devices found.")
         for item in devices:
             marker = " [default]" if item["is_default"] else ""
-            print(
+            _safe_print(
                 f"[{item['index']:>2}] {item['name']} | {item['hostapi_name']} | "
                 f"ch={item['max_input_channels']} | sr={int(item['default_samplerate'])} Hz | "
                 f"lat={item['default_low_input_latency']:.3f}s..{item['default_high_input_latency']:.3f}s"
@@ -2135,7 +2313,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             return 0
 
     if args.diagnose:
-        print(
+        _safe_print(
             f"\nRunning diagnostics (duration={args.duration}s, gil_stress={args.gil_stress})..."
         )
         rows = diagnose_audio_inputs(
@@ -2150,13 +2328,15 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 if isinstance(row["latency_s"], float)
                 else "n/a"
             )
-            print(
+            _safe_print(
                 f"mode={row['mode']:<8} | api={row['hostapi']:<18} | sr={str(row['actual_sr']):<6} "
                 f"(req={str(row['requested_sr']):<6}) | ch={row['channels']} | lat={lat:<7} | "
                 f"chunks={row['chunks']:<3} | gaps={row['gaps']:<3} | "
                 f"overflows={row['input_overflows']:<3} | drops={row['dropped_blocks']:<3} | "
                 f"released={row['released']} | err={row['error']}"
             )
+        if not any(row.get("error") is None and bool(row.get("released")) for row in rows):
+            return 1
     return 0
 
 
