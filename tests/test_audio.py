@@ -1696,7 +1696,8 @@ def test_stop_timeout_hanging_abort_error_reconciles_to_release_failed() -> None
                 raise OSError("Pa_AbortStream failed")
 
         def close(self, ignore_errors: bool = True) -> None:
-            del ignore_errors
+            if not ignore_errors:
+                raise OSError("Pa_CloseStream failed")
             self.closed = True
 
     capture = AudioCapture(
@@ -1987,6 +1988,298 @@ def test_cli_diagnose_exit_code_reflects_whether_any_trial_succeeded(
     assert audio._cli_main(["--diagnose", "--duration", "0.1"]) == 0
     cp950_stdout.flush()
     assert "Windows WASAPI" in raw_buf.getvalue().decode("cp950")
+
+
+def test_release_stream_sync_exception_before_close_marks_unreleased() -> None:
+    close_calls = 0
+
+    class BoomBeforeCloseStream(FakeInputStream):
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            super().close()
+
+    class FailingJoinReader(threading.Thread):
+        def __init__(self) -> None:
+            super().__init__(daemon=True)
+            self._alive = True
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def join(self, timeout: float | None = None) -> None:
+            del timeout
+            self._alive = False
+            raise RuntimeError("unexpected reader join failure")
+
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stream_factory=lambda **kw: BoomBeforeCloseStream(**kw),
+    )
+    capture.start(lambda _: None)
+    # Inject a reader whose join() raises before stream.close() is reached.
+    with capture._lock:
+        capture._reader = FailingJoinReader()
+
+    res = capture.stop()
+    assert close_calls == 0
+    assert res.released is False
+    assert res.stream_closed is False
+    assert res.state == "release_failed"
+    assert isinstance(res.error, RuntimeError)
+    assert "unexpected reader join failure" in str(res.error)
+    assert capture.state == "release_failed"
+    assert capture.device_released is False
+    with pytest.raises(RuntimeError, match="failed to confirm release"):
+        capture.start(lambda _: None)
+
+
+def test_close_stream_strict_distinguishes_stopped_stream_from_close_failure() -> None:
+    # 1) stop() raises PortAudioError(-9983 / Stream is stopped), close() succeeds -> restartable.
+    class AlreadyStoppedErrorStream(FakeInputStream):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.stop_calls = 0
+            self.close_calls = 0
+
+        def stop(self, ignore_errors: bool = True) -> None:
+            self.stop_calls += 1
+            if not ignore_errors:
+                raise audio.sd.PortAudioError(
+                    "Error stopping stream: Stream is stopped",
+                    -9983,
+                )
+
+        def close(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.close_calls += 1
+            self.closed = True
+
+    created_1: list[AlreadyStoppedErrorStream] = []
+    cap1 = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stream_factory=lambda **kw: (
+            created_1.append(AlreadyStoppedErrorStream(**kw)) or created_1[-1]
+        ),
+    )
+    cap1.start(lambda _: None)
+    res1 = cap1.stop()
+    assert created_1[0].stop_calls == 1
+    assert created_1[0].close_calls == 1
+    assert res1.released is True
+    assert res1.stream_closed is True
+    assert res1.state == "stopped"
+    assert res1.error is None
+    assert cap1.device_released is True
+    # Must allow restarting cleanly after confirmed close.
+    cap1.start(lambda _: None)
+    assert cap1.stop().released is True
+
+    # 2) stream.stopped is already True before stop(), close() succeeds -> skips stop() and restarts.
+    class PreStoppedStream(FakeInputStream):
+        def start(self) -> None:
+            super().start()
+            self.stopped = True
+
+        def stop(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            raise AssertionError("stop() should be skipped when stream.stopped is True")
+
+    cap2 = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stream_factory=lambda **kw: PreStoppedStream(**kw),
+    )
+    cap2.start(lambda _: None)
+    res2 = cap2.stop()
+    assert res2.released is True
+    assert res2.state == "stopped"
+    cap2.start(lambda _: None)
+    assert cap2.stop().released is True
+
+    # 3) stop() raises a non-stopped error, but close(ignore_errors=False) succeeds -> restartable.
+    class StopFailsCloseSucceedsStream(FakeInputStream):
+        def stop(self, ignore_errors: bool = True) -> None:
+            if not ignore_errors:
+                raise OSError("device disconnected during stop")
+
+        def close(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.closed = True
+
+    cap3 = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stream_factory=lambda **kw: StopFailsCloseSucceedsStream(**kw),
+    )
+    cap3.start(lambda _: None)
+    res3 = cap3.stop()
+    assert res3.released is True
+    assert res3.stream_closed is True
+    assert res3.state == "stopped"
+    assert res3.error is None
+    cap3.start(lambda _: None)
+    assert cap3.stop().released is True
+
+    # 4) stop() raises Stream is stopped AND close(ignore_errors=False) fails -> release_failed with close error.
+    class StoppedThenCloseFailsStream(FakeInputStream):
+        def stop(self, ignore_errors: bool = True) -> None:
+            if not ignore_errors:
+                raise audio.sd.PortAudioError(
+                    "Error stopping stream: Stream is stopped",
+                    -9983,
+                )
+
+        def close(self, ignore_errors: bool = True) -> None:
+            if not ignore_errors:
+                raise OSError("Pa_CloseStream actual failure")
+
+    cap4 = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stream_factory=lambda **kw: StoppedThenCloseFailsStream(**kw),
+    )
+    cap4.start(lambda _: None)
+    res4 = cap4.stop()
+    assert res4.released is False
+    assert res4.stream_closed is False
+    assert res4.state == "release_failed"
+    assert isinstance(res4.error, OSError)
+    assert "Pa_CloseStream actual failure" in str(res4.error)
+    assert cap4.device_released is False
+    with pytest.raises(RuntimeError, match="failed to confirm release"):
+        cap4.start(lambda _: None)
+
+
+def test_spawn_stream_release_failure_does_not_block_sync_and_retains_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SlowSyncCleanupStream(FakeInputStream):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.sync_cleanup_called = False
+
+        def abort(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+        def stop(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+        def close(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+    created: list[SlowSyncCleanupStream] = []
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stop_timeout=0.08,
+        stream_factory=lambda **kw: (
+            created.append(SlowSyncCleanupStream(**kw)) or created[-1]
+        ),
+    )
+    capture.start(lambda _: None)
+
+    original_start = threading.Thread.start
+
+    def fail_release_thread_start(self: threading.Thread) -> None:
+        if self.name == "soundguard-audio-release":
+            raise RuntimeError("can't start release thread")
+        original_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_release_thread_start)
+
+    t0 = time.monotonic()
+    res = capture.stop()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5, f"stop() fell back to blocking sync cleanup ({elapsed:.3f}s)"
+    assert created[0].sync_cleanup_called is False
+    assert res.released is False
+    assert res.stream_closed is False
+    assert res.worker_stopped is True
+    assert res.state == "release_failed"
+    assert isinstance(res.error, RuntimeError)
+    assert "can't start release thread" in str(res.error)
+    assert capture.state == "release_failed"
+    assert capture.device_released is False
+    assert capture._stream is created[0]
+
+    # Device ownership must be retained: repeated stop stays unreleased and restart is blocked.
+    again = capture.stop()
+    assert again.released is False
+    assert again.stream_closed is False
+    assert again.state == "release_failed"
+    with pytest.raises(RuntimeError, match="failed to confirm release"):
+        capture.start(lambda _: None)
+
+
+def test_start_rollback_release_thread_spawn_failure_does_not_block_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SlowRollbackStream(FakeInputStream):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.sync_cleanup_called = False
+
+        def stop(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+        def close(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+    created: list[SlowRollbackStream] = []
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stop_timeout=0.08,
+        stream_factory=lambda **kw: (
+            created.append(SlowRollbackStream(**kw)) or created[-1]
+        ),
+    )
+
+    original_start = threading.Thread.start
+
+    def fail_worker_and_release_start(self: threading.Thread) -> None:
+        if self.name in ("soundguard-audio-worker", "soundguard-audio-release"):
+            raise RuntimeError(f"cannot start {self.name}")
+        original_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_worker_and_release_start)
+
+    t0 = time.monotonic()
+    with pytest.raises(AudioDeviceReleaseError) as exc_info:
+        capture.start(lambda _: None)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5, f"start() rollback blocked synchronously ({elapsed:.3f}s)"
+    assert created[0].sync_cleanup_called is False
+    assert exc_info.value.release_result.released is False
+    assert exc_info.value.release_result.stream_closed is False
+    assert exc_info.value.release_result.state == "release_failed"
+    assert capture.state == "release_failed"
+    assert capture.device_released is False
+    with pytest.raises(RuntimeError, match="failed to confirm release"):
+        capture.start(lambda _: None)
+
 
 
 

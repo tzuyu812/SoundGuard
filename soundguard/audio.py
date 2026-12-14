@@ -83,6 +83,29 @@ def _call_stream_method_strict(stream: Any, method_name: str) -> None:
     else:
         method()
 
+
+def _is_stream_stopped(stream: Any) -> bool:
+    """Return True if the stream explicitly reports that it is already stopped."""
+    try:
+        stopped_attr = getattr(stream, "stopped", None)
+    except Exception:
+        return False
+    return stopped_attr is True
+
+
+def _is_stream_already_stopped_error(exc: Exception) -> bool:
+    """Return True when an exception indicates the audio stream is already stopped."""
+    pa_stream_is_stopped = getattr(
+        getattr(sd, "_lib", None),
+        "paStreamIsStopped",
+        -9983,
+    )
+    if isinstance(exc, sd.PortAudioError):
+        if len(exc.args) >= 2 and exc.args[1] == pa_stream_is_stopped:
+            return True
+    message = str(exc).lower()
+    return "stream is stopped" in message or "pastreamisstopped" in message
+
 _SOXR_QUALITY_MAP: dict[str, str] = {
     "soxr_qq": "QQ",
     "soxr_lq": "LQ",
@@ -1352,6 +1375,7 @@ class AudioCapture:
                 raise _StreamStartRollbackError(
                     original=start_exc,
                     rollback_error=rollback_error,
+                    stream=stream,
                 ) from start_exc
             raise
 
@@ -1359,20 +1383,26 @@ class AudioCapture:
 
     @staticmethod
     def _close_stream_strict(stream: Any, *, started: bool) -> Exception | None:
-        close_error: Exception | None = None
-        if started:
+        if started and not _is_stream_stopped(stream) and hasattr(stream, "stop"):
             try:
                 _call_stream_method_strict(stream, "stop")
             except Exception as exc:
-                close_error = exc
-                logger.warning("Error stopping audio stream: %s", exc)
+                if _is_stream_already_stopped_error(exc):
+                    logger.debug(
+                        "Audio stream was already stopped before close: %s",
+                        exc,
+                    )
+                else:
+                    logger.warning(
+                        "Error stopping audio stream before close: %s",
+                        exc,
+                    )
         try:
             _call_stream_method_strict(stream, "close")
         except Exception as exc:
-            if close_error is None:
-                close_error = exc
             logger.warning("Error closing audio stream: %s", exc)
-        return close_error
+            return exc
+        return None
 
     def _release_stream_sync(
         self,
@@ -1383,10 +1413,11 @@ class AudioCapture:
         deadline: float,
     ) -> None:
         close_error: Exception | None = None
-        stream_closed = True
+        stream_closed = False
         try:
             reader_alive = False
             aborted_ok = False
+            abort_error: Exception | None = None
             if reader is not None and reader is not threading.current_thread():
                 # Reserve a small margin before the caller's stop_timeout deadline
                 # so non-hanging abort() + reader timeout finalizes state cleanly
@@ -1405,12 +1436,19 @@ class AudioCapture:
                         try:
                             if hasattr(stream, "abort"):
                                 _call_stream_method_strict(stream, "abort")
-                            else:
+                            elif hasattr(stream, "stop"):
                                 _call_stream_method_strict(stream, "stop")
                             aborted_ok = True
                         except Exception as exc:
-                            close_error = exc
-                            logger.warning("Error aborting audio stream: %s", exc)
+                            if _is_stream_already_stopped_error(exc):
+                                aborted_ok = True
+                                logger.debug(
+                                    "Audio stream was already stopped during abort: %s",
+                                    exc,
+                                )
+                            else:
+                                abort_error = exc
+                                logger.warning("Error aborting audio stream: %s", exc)
                     abort_finished_at = time.monotonic()
                     remaining = max(0.0, reader_deadline - abort_finished_at)
                     if (
@@ -1427,40 +1465,73 @@ class AudioCapture:
 
             if reader_alive:
                 stream_closed = False
-                if close_error is None:
-                    close_error = TimeoutError(
-                        "Audio reader thread did not exit before stream release timeout."
-                    )
+                close_error = abort_error or TimeoutError(
+                    "Audio reader thread did not exit before stream release timeout."
+                )
                 logger.warning(
                     "Skipping stream.close() because audio reader thread is still active."
                 )
-            elif stream is not None:
+            elif stream is None:
+                stream_closed = True
+            else:
                 err = self._close_stream_strict(stream, started=not aborted_ok)
                 if err is not None:
-                    if close_error is None:
-                        close_error = err
+                    close_error = err
                     stream_closed = False
-                elif close_error is not None:
-                    stream_closed = False
-
-            if raw_queue is not None:
-                with self._lock:
-                    self._last_dropped_blocks = max(
-                        self._last_dropped_blocks, raw_queue.dropped_blocks
-                    )
-                    self._last_input_overflows = max(
-                        self._last_input_overflows, raw_queue.input_overflows
-                    )
-                raw_queue.close()
+                else:
+                    stream_closed = True
+        except Exception as exc:
+            stream_closed = False
+            if close_error is None:
+                close_error = exc
+            logger.warning("Unexpected error releasing audio stream: %s", exc)
         finally:
+            if raw_queue is not None:
+                try:
+                    with self._lock:
+                        self._last_dropped_blocks = max(
+                            self._last_dropped_blocks, raw_queue.dropped_blocks
+                        )
+                        self._last_input_overflows = max(
+                            self._last_input_overflows, raw_queue.input_overflows
+                        )
+                    raw_queue.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Error closing raw audio queue during release: %s",
+                        exc,
+                    )
             with self._lock:
                 if reader is not None and self._reader is reader and not reader.is_alive():
                     self._reader = None
+                self._stream = stream if (not stream_closed and stream is not None) else None
                 self._stream_closed_confirmed = stream_closed
                 self._stream_close_error = close_error
                 self._stream_releasing = False
                 self._reconcile_stopped_locked()
                 self._state_cond.notify_all()
+
+    def _mark_stream_release_spawn_failed_locked(
+        self,
+        *,
+        stream: Any | None,
+        raw_queue: _BoundedLatestQueue | None,
+        error: Exception,
+    ) -> None:
+        if raw_queue is not None:
+            self._last_dropped_blocks = max(
+                self._last_dropped_blocks, raw_queue.dropped_blocks
+            )
+            self._last_input_overflows = max(
+                self._last_input_overflows, raw_queue.input_overflows
+            )
+        if stream is not None:
+            self._stream = stream
+        self._stream_closed_confirmed = False
+        self._stream_close_error = error
+        self._stream_releasing = False
+        self._reconcile_stopped_locked()
+        self._state_cond.notify_all()
 
     def _spawn_stream_release(
         self,
@@ -1483,14 +1554,26 @@ class AudioCapture:
         )
         try:
             release_thread.start()
-        except Exception:
-            # Fallback if OS thread creation fails; release synchronously.
-            self._release_stream_sync(
-                stream=stream,
-                raw_queue=raw_queue,
-                reader=reader,
-                deadline=deadline,
+        except Exception as exc:
+            # Never fall back to synchronous stream.abort()/close(), which could
+            # block past stop_timeout. Report unconfirmed release and retain
+            # device ownership instead.
+            logger.warning(
+                "Failed to start audio stream release thread; "
+                "leaving device release unconfirmed: %s",
+                exc,
             )
+            if raw_queue is not None:
+                try:
+                    raw_queue.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._mark_stream_release_spawn_failed_locked(
+                    stream=stream,
+                    raw_queue=raw_queue,
+                    error=exc,
+                )
 
     def start(
         self,
@@ -1679,11 +1762,17 @@ class AudioCapture:
                     )
                     try:
                         release_thread.start()
-                    except Exception:
-                        close_err = self._close_stream_strict(stream, started=True)
-                        self._stream_closed_confirmed = close_err is None
-                        self._stream_close_error = close_err
-                        self._stream_releasing = False
+                    except Exception as spawn_exc:
+                        logger.warning(
+                            "Failed to start rollback stream release thread; "
+                            "leaving device release unconfirmed: %s",
+                            spawn_exc,
+                        )
+                        self._mark_stream_release_spawn_failed_locked(
+                            stream=stream,
+                            raw_queue=raw_queue,
+                            error=spawn_exc,
+                        )
 
                     self._reconcile_stopped_locked()
                     while self._stream_releasing or not self._threads_stopped_locked():
@@ -1720,7 +1809,7 @@ class AudioCapture:
             except AudioDeviceReleaseError:
                 raise
             except _StreamStartRollbackError as exc:
-                self._stream = None
+                self._stream = exc.stream
                 self._queue = None
                 self._worker = None
                 self._reader = None
@@ -1995,10 +2084,17 @@ class AudioCapture:
 class _StreamStartRollbackError(Exception):
     """Internal wrapper carrying a failed rollback exception from stream.start()."""
 
-    def __init__(self, *, original: Exception | None, rollback_error: Exception) -> None:
+    def __init__(
+        self,
+        *,
+        original: Exception | None,
+        rollback_error: Exception,
+        stream: Any | None = None,
+    ) -> None:
         super().__init__(str(rollback_error))
         self.original = original
         self.rollback_error = rollback_error
+        self.stream = stream
 
 
 _default_capture_lock = threading.Lock()
