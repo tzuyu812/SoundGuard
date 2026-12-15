@@ -2277,12 +2277,137 @@ def test_start_rollback_release_thread_spawn_failure_does_not_block_sync(
     assert exc_info.value.release_result.state == "release_failed"
     assert capture.state == "release_failed"
     assert capture.device_released is False
+    assert capture._stream is created[0]
     with pytest.raises(RuntimeError, match="failed to confirm release"):
         capture.start(lambda _: None)
 
 
+def test_release_thread_construction_failure_on_stop_retains_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SlowCleanupStream(FakeInputStream):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.sync_cleanup_called = False
+
+        def abort(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+        def stop(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+        def close(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+    created: list[SlowCleanupStream] = []
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stop_timeout=0.08,
+        stream_factory=lambda **kw: (
+            created.append(SlowCleanupStream(**kw)) or created[-1]
+        ),
+    )
+    capture.start(lambda _: None)
+
+    original_thread = threading.Thread
+
+    def fail_release_thread_init(*args: Any, **kwargs: Any) -> threading.Thread:
+        if kwargs.get("name") == "soundguard-audio-release":
+            raise RuntimeError("cannot construct release thread")
+        return original_thread(*args, **kwargs)
+
+    monkeypatch.setattr(audio.threading, "Thread", fail_release_thread_init)
+
+    t0 = time.monotonic()
+    res = capture.stop()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5, f"stop() blocked past stop_timeout ({elapsed:.3f}s)"
+    assert created[0].sync_cleanup_called is False
+    assert res.released is False
+    assert res.stream_closed is False
+    assert res.worker_stopped is True
+    assert res.state == "release_failed"
+    assert isinstance(res.error, RuntimeError)
+    assert "cannot construct release thread" in str(res.error)
+    assert capture.state == "release_failed"
+    assert capture.device_released is False
+    assert capture._stream is created[0]
+
+    again = capture.stop()
+    assert again.released is False
+    assert again.stream_closed is False
+    assert again.state == "release_failed"
+    with pytest.raises(RuntimeError, match="failed to confirm release"):
+        capture.start(lambda _: None)
 
 
+def test_release_thread_construction_failure_on_start_rollback_retains_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SlowRollbackStream(FakeInputStream):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.sync_cleanup_called = False
 
+        def stop(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
 
+        def close(self, ignore_errors: bool = True) -> None:
+            del ignore_errors
+            self.sync_cleanup_called = True
+            time.sleep(1.5)
+
+    created: list[SlowRollbackStream] = []
+    capture = AudioCapture(
+        input_sample_rate=SAMPLE_RATE_HZ,
+        channels=1,
+        blocksize=1_600,
+        stop_timeout=0.08,
+        stream_factory=lambda **kw: (
+            created.append(SlowRollbackStream(**kw)) or created[-1]
+        ),
+    )
+
+    original_thread = threading.Thread
+
+    def fail_worker_and_release_thread_init(*args: Any, **kwargs: Any) -> threading.Thread:
+        name = kwargs.get("name")
+        if name == "soundguard-audio-worker":
+            raise RuntimeError("cannot construct worker thread")
+        if name == "soundguard-audio-release":
+            raise RuntimeError("cannot construct rollback release thread")
+        return original_thread(*args, **kwargs)
+
+    monkeypatch.setattr(audio.threading, "Thread", fail_worker_and_release_thread_init)
+
+    t0 = time.monotonic()
+    with pytest.raises(AudioDeviceReleaseError) as exc_info:
+        capture.start(lambda _: None)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5, f"start() rollback blocked synchronously ({elapsed:.3f}s)"
+    assert created[0].sync_cleanup_called is False
+    assert exc_info.value.release_result.released is False
+    assert exc_info.value.release_result.stream_closed is False
+    assert exc_info.value.release_result.state == "release_failed"
+    assert isinstance(exc_info.value.release_result.error, RuntimeError)
+    assert "cannot construct rollback release thread" in str(
+        exc_info.value.release_result.error
+    )
+    assert capture.state == "release_failed"
+    assert capture.device_released is False
+    assert capture._stream is created[0]
+    with pytest.raises(RuntimeError, match="failed to confirm release"):
+        capture.start(lambda _: None)
 

@@ -1541,18 +1541,18 @@ class AudioCapture:
         reader: threading.Thread | None,
         deadline: float,
     ) -> None:
-        release_thread = threading.Thread(
-            target=self._release_stream_sync,
-            kwargs={
-                "stream": stream,
-                "raw_queue": raw_queue,
-                "reader": reader,
-                "deadline": deadline,
-            },
-            name="soundguard-audio-release",
-            daemon=True,
-        )
         try:
+            release_thread = threading.Thread(
+                target=self._release_stream_sync,
+                kwargs={
+                    "stream": stream,
+                    "raw_queue": raw_queue,
+                    "reader": reader,
+                    "deadline": deadline,
+                },
+                name="soundguard-audio-release",
+                daemon=True,
+            )
             release_thread.start()
         except Exception as exc:
             # Never fall back to synchronous stream.abort()/close(), which could
@@ -1749,18 +1749,18 @@ class AudioCapture:
                     self._stream_closed_confirmed = False
                     self._stream_close_error = None
 
-                    release_thread = threading.Thread(
-                        target=self._release_stream_sync,
-                        kwargs={
-                            "stream": stream,
-                            "raw_queue": raw_queue,
-                            "reader": reader if reader_started else None,
-                            "deadline": rollback_deadline,
-                        },
-                        name="soundguard-audio-release",
-                        daemon=True,
-                    )
                     try:
+                        release_thread = threading.Thread(
+                            target=self._release_stream_sync,
+                            kwargs={
+                                "stream": stream,
+                                "raw_queue": raw_queue,
+                                "reader": reader if reader_started else None,
+                                "deadline": rollback_deadline,
+                            },
+                            name="soundguard-audio-release",
+                            daemon=True,
+                        )
                         release_thread.start()
                     except Exception as spawn_exc:
                         logger.warning(
