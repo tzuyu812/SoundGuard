@@ -11,7 +11,7 @@ import pytest
 import soundguard.real_controller as real_controller
 
 from soundguard.alert_engine import AlertEngine
-from soundguard.audio import AudioCapture, compute_spectrum
+from soundguard.audio import AudioCapture, ReleaseResult, compute_spectrum
 from soundguard.real_controller import RealController
 from tests.fixtures import mock_alert_event, mock_audio_chunk
 
@@ -19,6 +19,7 @@ from tests.fixtures import mock_alert_event, mock_audio_chunk
 class CaptureStub:
     state = "stopped"
     dropped_blocks = 0
+    input_overflows = 0
     starts = 0
     stops = 0
     hold_cleanup = False
@@ -31,6 +32,17 @@ class CaptureStub:
     def stop(self):
         self.stops += 1
         self.state = "stopping" if self.hold_cleanup else "stopped"
+        return self.last_release_result
+
+    @property
+    def device_released(self):
+        return self.state == "stopped"
+
+    @property
+    def last_release_result(self):
+        released = self.device_released
+        return ReleaseResult(released, released, released, self.state,
+                             self.dropped_blocks, self.input_overflows)
 
 
 class ClassifierStub:
@@ -145,6 +157,7 @@ def isolated_microphone(monkeypatch):
     # 模擬重新啟動程序，避免隔離裝置的測試影響下一個案例。
     monkeypatch.setattr(real_controller, "_microphone_lock", Lock())
     monkeypatch.setattr(real_controller, "_microphone_quarantined", Event())
+    monkeypatch.setattr(real_controller, "_quarantined_capture", None)
 
 
 @pytest.fixture
@@ -175,9 +188,11 @@ def rig():
 
 def test_real_pipeline_and_idempotent_confirmation_after_stop(rig):
     controller = rig.controller
+    assert not controller.get_snapshot().needs_polling
     controller.start()
     controller.start()
     wait_for(lambda: controller.get_snapshot().status == "running")
+    assert controller.get_snapshot().needs_polling
     controller.set_mode("indoor")
     rig.capture.emit(chunk(0))
     wait_for(lambda: len(controller.get_snapshot().recent_events) == 1)
@@ -188,6 +203,7 @@ def test_real_pipeline_and_idempotent_confirmation_after_stop(rig):
     controller.stop()
     controller.stop()
     wait_for(lambda: controller.get_snapshot().status == "stopped")
+    wait_for(lambda: not controller.get_snapshot().needs_polling)
     controller.acknowledge("0")
     wait_for(lambda: controller.get_snapshot().recent_events[0]["status"] == "acknowledged")
     at = controller.get_snapshot().recent_events[0]["acknowledged_at"]
@@ -196,6 +212,25 @@ def test_real_pipeline_and_idempotent_confirmation_after_stop(rig):
     assert controller.get_snapshot().recent_events[0]["acknowledged_at"] == at
     assert not controller.get_snapshot().pending_events
     assert rig.capture.starts == rig.capture.stops == 1
+
+
+def test_history_refresh_polls_until_snapshot_is_ready(rig, monkeypatch):
+    entered, resume = Event(), Event()
+    original = rig.store.load_event_snapshot
+
+    def load(limit):
+        entered.set()
+        assert resume.wait(5)
+        return original(limit)
+
+    monkeypatch.setattr(rig.store, "load_event_snapshot", load)
+    rig.controller.refresh_history()
+    try:
+        assert entered.wait(5)
+        assert rig.controller.get_snapshot().needs_polling
+    finally:
+        resume.set()
+    wait_for(lambda: not rig.controller.get_snapshot().needs_polling)
 
 
 def test_stop_during_model_load_and_restart(rig):
@@ -258,7 +293,9 @@ def test_reports_raw_loss_while_waiting_and_tracks_empty_inference(rig, monkeypa
     controller.start()
     wait_for(lambda: controller.get_snapshot().status == "running")
     rig.capture.dropped_blocks = 4
-    wait_for(lambda: controller.get_snapshot().dropped_blocks == 4)
+    rig.capture.input_overflows = 2
+    wait_for(lambda: controller.get_snapshot().dropped_blocks == 4
+             and controller.get_snapshot().input_overflows == 2)
     assert controller.get_snapshot().received_windows == 0
     try:
         rig.capture.emit(chunk(0))
@@ -360,7 +397,7 @@ def test_session_timeout_during_model_load_never_opens_capture(rig, monkeypatch)
     assert rig.classifier.loads == 1
 
 
-def test_second_session_cannot_open_microphone(rig):
+def test_second_session_cannot_open_microphone(rig, caplog):
     controller = rig.controller
     controller.start()
     wait_for(lambda: controller.get_snapshot().status == "running")
@@ -372,6 +409,9 @@ def test_second_session_cannot_open_microphone(rig):
         other.start()
         wait_for(lambda: other.get_snapshot().status == "error")
         assert "另一個工作階段" in other.get_snapshot().error
+        assert "20 秒" in other.get_snapshot().error
+        assert "開始監測" in other.get_snapshot().error
+        assert not any(record.exc_info for record in caplog.records)
         assert other_device.starts == 0
         controller.stop()
         wait_for(lambda: controller.get_snapshot().status == "stopped")
@@ -472,7 +512,10 @@ def test_audio_queue_keeps_latest_two_and_marks_gap(rig):
     rig.capture.emit(chunk(0))
     assert rig.classifier.classifying.wait(2)
     rig.capture.dropped_blocks = 3
-    for index in range(1, 5):
+    rig.capture.emit(chunk(1))
+    rig.hooks.gap()
+    # 丟掉帶 A 斷點旗標的視窗後，下一個保留視窗仍需重置連擊。
+    for index in range(2, 5):
         rig.capture.emit(chunk(index))
     assert controller.get_snapshot().dropped_windows == 2
     rig.classifier.hold_classify.set()
@@ -643,11 +686,122 @@ def test_capture_close_exception_keeps_microphone_locked(isolated_microphone):
     wait_for(lambda: controller.get_snapshot().status == "running")
     controller.stop()
     wait_for(lambda: controller.get_snapshot().status == "error")
-    assert capture.state == "stopped"
+    result = capture.last_release_result
+    assert result is not None
+    assert result.state == "release_failed"
+    assert not result.released and not result.stream_closed and result.worker_stopped
+    assert isinstance(result.error, OSError)
+    assert not capture.device_released
+    assert real_controller._quarantined_capture is capture
     assert not controller.get_snapshot().can_start
     assert "重新啟動 SoundGuard" in controller.get_snapshot().error
     assert store.closings == 1
     assert_microphone_quarantined()
+
+
+def test_capture_start_failure_with_confirmed_release_allows_retry(isolated_microphone):
+    class RetryCapture(CaptureStub):
+        def start(self, on_chunk):
+            if not self.starts:
+                self.starts += 1
+                raise OSError("啟動失敗，未佔用裝置")
+            super().start(on_chunk)
+
+    device = RetryCapture()
+    controller = RealController(
+        lambda error, gap: device, ClassifierStub(), AlertStub(), StoreStub().open, compute_spectrum
+    )
+    try:
+        controller.start()
+        wait_for(lambda: controller.get_snapshot().status == "error")
+        assert controller.get_snapshot().can_start and device.device_released
+        assert not real_controller._microphone_lock.locked()
+        controller.start()
+        wait_for(lambda: controller.get_snapshot().status == "running")
+        assert device.starts == 2
+    finally:
+        controller.stop()
+        wait_for(lambda: controller.get_snapshot().status == "stopped")
+
+
+def test_stopping_retains_ownership_until_async_release_is_confirmed(isolated_microphone):
+    capture = CaptureStub()
+    capture.hold_cleanup = True
+    controller = RealController(
+        lambda error, gap: capture, ClassifierStub(), AlertStub(), StoreStub().open,
+        compute_spectrum,
+    )
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    controller.stop()
+    try:
+        wait_for(lambda: capture.state == "stopping")
+        assert real_controller._microphone_lock.locked()
+        assert controller.get_snapshot().status == "stopping"
+        capture.input_overflows = 3
+        capture.dropped_blocks = 2
+    finally:
+        capture.state = "stopped"
+        wait_for(lambda: controller.get_snapshot().status == "stopped")
+    snapshot = controller.get_snapshot()
+    assert (snapshot.input_overflows, snapshot.dropped_blocks) == (3, 2)
+    assert not real_controller._microphone_lock.locked()
+
+
+def test_gap_is_ordered_and_overflows_do_not_reset_earlier_windows(rig):
+    controller = rig.controller
+    controller.start()
+    wait_for(lambda: controller.get_snapshot().status == "running")
+    rig.capture.emit(chunk(0))
+    wait_for(lambda: controller.get_snapshot().processed_windows == 1)
+    rig.capture.input_overflows = 1
+    rig.capture.dropped_blocks = 1
+    rig.capture.emit(chunk(1))
+    wait_for(lambda: controller.get_snapshot().processed_windows == 2)
+    rig.hooks.gap()
+    rig.capture.emit(chunk(2))
+    wait_for(lambda: controller.get_snapshot().processed_windows == 3)
+    assert rig.alerts.calls == ["gap", "0", "1", "gap", "2"]
+    snapshot = controller.get_snapshot()
+    assert (snapshot.input_overflows, snapshot.dropped_blocks, snapshot.dropped_windows) == (1, 1, 0)
+
+
+def test_gap_resets_alert_escalation_streak():
+    capture = CaptureStub()
+    store = StoreStub()
+    hooks = []
+
+    def open_capture(error, gap):
+        hooks.append(gap)
+        return capture
+
+    class ScoredClassifier(ClassifierStub):
+        def classify(self, chunk):
+            index = int(chunk["chunk_id"])
+            return {"chunk_id": chunk["chunk_id"], "predictions": [
+                {"label_id": "car_horn", "score": 0.30 if index < 2 else 0.99}
+            ]}
+
+    controller = RealController(
+        open_capture, ScoredClassifier(), AlertEngine(), store.open, compute_spectrum,
+    )
+    try:
+        controller.start()
+        wait_for(lambda: controller.get_snapshot().status == "running")
+        for index in range(5):
+            if index == 3:
+                hooks[0]()
+            capture.emit(chunk(index))
+            wait_for(lambda: controller.get_snapshot().processed_windows == index + 1)
+            if index == 3:
+                assert [event["level"] for event in store.records.values()] == ["low"]
+        wait_for(lambda: len(controller.get_snapshot().recent_events) == 2)
+        assert [(event["chunk_id"], event["level"]) for event in store.records.values()] == [
+            ("1", "low"), ("4", "high"),
+        ]
+    finally:
+        controller.stop()
+        wait_for(lambda: controller.get_snapshot().status == "stopped")
 
 
 def assert_microphone_quarantined():
@@ -675,6 +829,7 @@ def test_cleanup_timeout_closes_store_but_retains_ownership(isolated_microphone,
                 resume.wait(3)
                 self.state = "stopped"
             returned.set()
+            return self.last_release_result
 
     device = SlowCapture()
     store = StoreStub()

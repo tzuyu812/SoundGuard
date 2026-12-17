@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from soundguard import audio, events
+from soundguard import audio, classifier, events
 from soundguard.classifier import SoundClassifier
 from soundguard.contracts import HOP_SAMPLES, SAMPLE_RATE_HZ, WINDOW_SAMPLES
 from soundguard.real_controller import SQLiteEventStore, create_real_controller
@@ -75,6 +75,7 @@ def test_history_refresh_stays_consistent_during_concurrent_confirmation(tmp_pat
 
 
 def test_real_pipeline_with_local_yamnet_and_sqlite(tmp_path, monkeypatch):
+    monkeypatch.setattr(classifier, "_default_classifier", None)
     model_dir = getenv("SOUNDGUARD_YAMNET_MODEL_DIR")
     if not model_dir:
         pytest.skip("請設定 SOUNDGUARD_YAMNET_MODEL_DIR 後執行本機模型整合測試。")
@@ -121,7 +122,7 @@ def test_real_pipeline_with_local_yamnet_and_sqlite(tmp_path, monkeypatch):
     controller = create_real_controller(
         db_path=database,
         capture_factory=lambda error, gap: audio.AudioCapture(
-            input_sample_rate=SAMPLE_RATE_HZ, stream_factory=Stream, on_error=error,
+            input_sample_rate=SAMPLE_RATE_HZ, stream_factory=Stream, on_error=error, on_gap=gap,
         ),
     )
     controller.set_mode("indoor")
@@ -157,6 +158,7 @@ def test_real_pipeline_with_local_yamnet_and_sqlite(tmp_path, monkeypatch):
         streams[0].emit(WINDOW_SAMPLES, overflow=True)
         after_gap = wait_for_audio(first.latest_audio["chunk_id"])
         assert not after_gap.recent_events and not after_gap.unsaved_events
+        assert after_gap.input_overflows == 1 and after_gap.dropped_blocks == 0
         assert after_gap.latest_audio["captured_at"] == now - timedelta(seconds=0.975)
         now += timedelta(seconds=0.48)
         streams[0].emit(HOP_SAMPLES)
@@ -186,12 +188,28 @@ def test_real_pipeline_with_local_yamnet_and_sqlite(tmp_path, monkeypatch):
         assert len(streams) == 2 and model_loads == [Path(model_dir).resolve()]
         assert controller.get_snapshot().recent_events == [confirmed]
         assert events.list_events(db_path=database) == [confirmed]
+        controller.stop()
+        wait_for(lambda: controller.get_snapshot().status == "stopped")
+        # 新分頁有自己的控制器與音源，但共用同一份已載入的模型。
+        controller = create_real_controller(
+            db_path=database,
+            capture_factory=lambda error, gap: audio.AudioCapture(
+                input_sample_rate=SAMPLE_RATE_HZ, stream_factory=Stream, on_error=error, on_gap=gap,
+            ),
+        )
+        controller.start()
+        wait_until_running()
+        streams[2].emit(WINDOW_SAMPLES)
+        assert wait_for_audio().classification["predictions"][0]["label_id"] == "smoke_alarm"
+        assert model_loads == [Path(model_dir).resolve()]
     finally:
         controller.stop()
         wait_for(lambda: controller.get_snapshot().status in ("stopped", "error"))
 
 
 def test_real_mode_surfaces_missing_local_model_without_opening_microphone(tmp_path, monkeypatch):
+    # 模擬以不存在的模型路徑啟動新程序，隔離其他測試的模型快取。
+    monkeypatch.setattr(classifier, "_default_classifier", None)
     monkeypatch.setenv("SOUNDGUARD_YAMNET_MODEL_DIR", str(tmp_path / "missing-model"))
     opened = []
     controller = create_real_controller(

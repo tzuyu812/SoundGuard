@@ -57,6 +57,8 @@ class MonitoringSnapshot:
     inference_in_progress: bool = False
     latest_triggered_alert: bool = False
     new_high_alerts: tuple[AlertEvent, ...] = ()
+    input_overflows: int = 0
+    needs_polling: bool = True
 
 
 class MonitoringController(Protocol):

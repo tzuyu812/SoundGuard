@@ -1,5 +1,7 @@
 """在背景協調收音、辨識、警示與事件儲存。"""
 
+from __future__ import annotations
+
 from collections import deque
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
@@ -9,7 +11,7 @@ import logging
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic, sleep
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from soundguard import events
 from soundguard.controller import HISTORY_LIMIT, MonitoringSnapshot, Spectrum
@@ -22,6 +24,10 @@ from soundguard.contracts import (
     Mode,
 )
 
+if TYPE_CHECKING:
+    from soundguard.audio import ReleaseResult
+
+
 logger = logging.getLogger(__name__)
 AUDIO_QUEUE_SIZE = 2
 CAPTURE_CLEANUP_TIMEOUT = 6.0
@@ -29,6 +35,7 @@ SESSION_GRACE_SECONDS = 20.0
 _HOP_SECONDS = HOP_SAMPLES / SAMPLE_RATE_HZ
 _microphone_lock = Lock()
 _microphone_quarantined = Event()
+_quarantined_capture: Capture | None = None
 
 
 class Capture(Protocol):
@@ -36,8 +43,14 @@ class Capture(Protocol):
     def state(self) -> str: ...
     @property
     def dropped_blocks(self) -> int: ...
+    @property
+    def input_overflows(self) -> int: ...
+    @property
+    def device_released(self) -> bool: ...
+    @property
+    def last_release_result(self) -> ReleaseResult | None: ...
     def start(self, on_chunk: Callable[[AudioChunk], None]) -> None: ...
-    def stop(self) -> None: ...
+    def stop(self) -> ReleaseResult: ...
 
 
 class Classifier(Protocol):
@@ -113,7 +126,7 @@ class RealController:
             self._chunks.clear()
             self._run += 1
             self._update(
-                status="starting", error=None, dropped_blocks=0, dropped_windows=0,
+                status="starting", error=None, input_overflows=0, dropped_blocks=0, dropped_windows=0,
                 latest_audio=None, spectrum=None, classification=None, startup_phase="initializing",
                 received_windows=0, processed_windows=0, empty_results=0, last_inference_ms=None,
                 inference_in_progress=False, latest_triggered_alert=False,
@@ -180,9 +193,11 @@ class RealController:
     def get_snapshot(self) -> MonitoringSnapshot:
         with self._condition:
             snapshot = self._snapshot
+            needs_polling = self._worker is not None
         # 大量歷史的複製在鎖外做，避免讓音訊回呼等待。
         return replace(
             snapshot,
+            needs_polling=needs_polling,
             latest_audio=snapshot.latest_audio.copy() if snapshot.latest_audio else None,
             classification={
                 "chunk_id": snapshot.classification["chunk_id"],
@@ -235,7 +250,7 @@ class RealController:
 
     def _signal_gap(self, run: int) -> None:
         with self._condition:
-            if run == self._run:
+            if run == self._run and not self._stop_requested and self._snapshot.status in ("starting", "running"):
                 self._gap = True
 
     def _signal_error(self, run: int, error: Exception) -> None:
@@ -272,7 +287,8 @@ class RealController:
                         stage = "監測"
                         self._monitor(store, run)
                         with self._condition:
-                            self._update(status="stopped")
+                            if self._snapshot.status != "error" and not self._start_requested:
+                                self._update(status="stopped")
                     elif request:
                         stage = "儲存確認狀態"
                         self._confirm(store, *request)
@@ -298,9 +314,9 @@ class RealController:
                     self._schedule()
 
     def _monitor(self, store: EventStore, run: int) -> None:
+        global _quarantined_capture
         assert self._classifier is not None
         capture = None
-        capture_started = False
         owns_device = False
         stage = "儲存尚未寫入的警示"
         try:
@@ -317,7 +333,15 @@ class RealController:
                     with self._condition:
                         self._update(can_start=False)
                     raise RuntimeError("先前無法確認麥克風已釋放。請停止並重新啟動 SoundGuard 的 Python 程序。")
-                raise RuntimeError("麥克風正由另一個工作階段使用。")
+                # 分頁競爭或重新整理後的寬限期是可重試狀態，無須記錄例外堆疊。
+                with self._condition:
+                    self._update(
+                        status="error", startup_phase=None,
+                        error="麥克風正由另一個工作階段使用。請先在原分頁停止監測。"
+                              "若剛重新整理或關閉分頁，請等候 20 秒心跳寬限及裝置清理"
+                              "（最多另需 6 秒），再按「開始監測」。",
+                    )
+                return
             if not self._model_loaded:
                 stage = "初始化分類模型"
                 self._classifier.prepare_model()
@@ -343,7 +367,6 @@ class RealController:
                 capture = None
                 return
             capture.start(lambda chunk: self._enqueue(run, chunk))
-            capture_started = True
             with self._condition:
                 if not self._stop_requested:
                     self._update(status="running", startup_phase=None)
@@ -357,21 +380,17 @@ class RealController:
                     with self._condition:
                         self._update(status="stopping", startup_phase=None)
                     try:
-                        dropped_blocks = self._close_capture(capture)
-                        if not capture_started:
-                            # A 的啟動例外未區分「裝置從未開啟」和「回收失敗」。
-                            raise RuntimeError("音訊裝置啟動失敗，無法確認釋放結果。")
+                        self._close_capture(capture)
                     except Exception as exc:
                         # 清理結果不明時保留程序鎖，連其他 Session 也不能再開裝置。
                         owns_device = False
+                        _quarantined_capture = capture
                         _microphone_quarantined.set()
                         with self._condition:
                             self._update(can_start=False)
                         raise RuntimeError(
                             f"{exc} 麥克風已鎖定，請停止並重新啟動 SoundGuard 的 Python 程序。"
                         ) from exc
-                    with self._condition:
-                        self._update(dropped_blocks=dropped_blocks)
             finally:
                 if owns_device:
                     _microphone_lock.release()
@@ -379,25 +398,30 @@ class RealController:
                     self._chunks.clear()
                     self._update(latest_audio=None, spectrum=None, classification=None, inference_in_progress=False)
 
-    def _close_capture(self, capture: Capture) -> int:
-        # 底層 stop() 也可能卡住，讓監測工作和資料庫能在期限內結束。
+    def _close_capture(self, capture: Capture) -> None:
+        # 外層期限讓監測工作及資料庫能在底層清理卡住時結束。
         deadline = monotonic() + self._cleanup_timeout
-        outcome: list[int | Exception] = []
+        outcome: list[tuple[ReleaseResult, bool] | Exception] = []
 
         def close() -> None:
             try:
-                capture.stop()
-                while capture.state == "stopping":
+                result = capture.stop()
+                while result.state == "stopping":
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         raise TimeoutError("音訊裝置清理逾時。")
                     sleep(min(0.05, remaining))
-                if capture.state != "stopped":
-                    raise RuntimeError("無法確認音訊裝置已釋放。")
-                dropped_blocks = capture.dropped_blocks
+                    latest = capture.last_release_result
+                    if latest is not None:
+                        result = latest
+                confirmed = (
+                    result.state == capture.state == "stopped" and result.released
+                    and result.stream_closed and result.worker_stopped
+                    and result.error is None and capture.device_released
+                )
                 if monotonic() > deadline:
                     raise TimeoutError("音訊裝置清理逾時。")
-                outcome.append(dropped_blocks)
+                outcome.append((result, confirmed))
             except Exception as exc:
                 outcome.append(exc)
 
@@ -406,10 +430,20 @@ class RealController:
         cleanup.join(timeout=max(0, deadline - monotonic()))
         if cleanup.is_alive() or not outcome:
             raise TimeoutError("音訊裝置清理逾時。")
-        result = outcome[0]
-        if isinstance(result, Exception):
-            raise result
-        return result
+        if isinstance(outcome[0], Exception):
+            raise outcome[0]
+        result, confirmed = outcome[0]
+        with self._condition:
+            self._update(input_overflows=result.input_overflows, dropped_blocks=result.dropped_blocks)
+        if not confirmed:
+            detail = f" {result.error}" if result.error else ""
+            raise RuntimeError(f"無法確認音訊裝置已釋放。{detail}")
+
+    def _refresh_audio_counts(self, capture: Capture) -> None:
+        overflows, drops = capture.input_overflows, capture.dropped_blocks
+        with self._condition:
+            if (overflows, drops) != (self._snapshot.input_overflows, self._snapshot.dropped_blocks):
+                self._update(input_overflows=overflows, dropped_blocks=drops)
 
     def _cancelled(self) -> bool:
         with self._condition:
@@ -420,7 +454,6 @@ class RealController:
     def _consume(self, store: EventStore, capture: Capture) -> None:
         assert self._classifier is not None
         previous: AudioChunk | None = None
-        previous_drops = 0
         needs_gap = True
         while True:
             with self._condition:
@@ -445,10 +478,7 @@ class RealController:
                     mode = self._snapshot.mode
             if not ready:
                 # 即使尚未切出完整視窗，也回報 A 已知的原始佇列遺失。
-                raw_drops = capture.dropped_blocks
-                with self._condition:
-                    if raw_drops != self._snapshot.dropped_blocks:
-                        self._update(dropped_blocks=raw_drops)
+                self._refresh_audio_counts(capture)
                 continue
             if request:
                 self._confirm(store, *request)
@@ -457,12 +487,9 @@ class RealController:
                 self._reload_history(store)
                 continue
 
-            raw_drops = capture.dropped_blocks
-            needs_gap |= queued_gap or raw_drops != previous_drops
-            previous_drops = raw_drops
-            with self._condition:
-                if raw_drops != self._snapshot.dropped_blocks:
-                    self._update(dropped_blocks=raw_drops)
+            self._refresh_audio_counts(capture)
+            # 診斷計數可能已包含較晚的區塊，斷點依視窗上的旗標處理。
+            needs_gap |= queued_gap
             if previous is not None:
                 delta = (chunk["captured_at"] - previous["captured_at"]).total_seconds()
                 if chunk["chunk_id"] == previous["chunk_id"] or delta <= 0:
@@ -552,24 +579,17 @@ class RealController:
 
 
 class _YamnetClassifier:
-    """等背景工作開始才匯入 TensorFlow，同一控制器沿用同一模型。"""
-
-    def __init__(self) -> None:
-        self._classifier: Classifier | None = None
+    """取得麥克風鎖後才匯入 TensorFlow，跨分頁重用 B 的執行緒安全預設模型。"""
 
     def prepare_model(self) -> None:
-        if self._classifier is None:
-            from soundguard.classifier import SoundClassifier
+        from soundguard import classifier
 
-            self._classifier = SoundClassifier()
+        self._classifier = classifier
 
     def load_model(self) -> None:
-        assert self._classifier is not None
         self._classifier.load_model()
 
     def classify(self, chunk: AudioChunk) -> ClassificationResult:
-        if self._classifier is None:
-            raise RuntimeError("分類模型尚未載入。")
         return self._classifier.classify(chunk)
 
 
@@ -600,8 +620,7 @@ def create_real_controller(
     from soundguard.audio import AudioCapture, compute_spectrum
 
     def open_capture(on_error: Callable[[Exception], None], on_gap: Callable[[], None]) -> Capture:
-        # A 尚未公開斷點回呼，現階段另用區塊遺失量與視窗時間推斷。
-        return AudioCapture(on_error=on_error)
+        return AudioCapture(on_error=on_error, on_gap=on_gap)
 
     @contextmanager
     def open_store():

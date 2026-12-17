@@ -144,12 +144,16 @@ def test_classification_states_and_quiet_audio_readout() -> None:
         snapshot, latest_audio=audio,
         classification={"chunk_id": audio["chunk_id"], "predictions": []},
         processed_windows=1, empty_results=1, last_inference_ms=12.3,
-        dropped_blocks=2, dropped_windows=1,
+        input_overflows=3, dropped_blocks=2, dropped_windows=1,
     )
     app.run()
     assert any("最近一筆推論已完成" in item.value for item in app.caption)
     assert any("空結果 1" in item.value and "12.3 ms" in item.value for item in app.caption)
-    assert any("原始音訊區塊遺失 2" in item.value for item in app.caption)
+    diagnostics = app.get("expander")[0]
+    assert diagnostics.proto.label == "監測診斷" and not diagnostics.proto.expanded
+    assert any("PortAudio overflow 3 · A 原始佇列丟棄 2 · D 推論視窗丟棄 1" in item.value
+               for item in app.caption)
+    assert not app.warning
     app.toggle(key="sg-analysis").set_value(True).run()
     assert any("峰值 92 μ · RMS 92 μ" in item.value for item in app.caption)
     snapshot = replace(
@@ -160,43 +164,68 @@ def test_classification_states_and_quiet_audio_readout() -> None:
     app.run()
     assert any("下一個視窗正在推論" in item.value for item in app.caption)
     assert any("尚未觸發新警示" in item.value for item in app.caption)
+    snapshot = replace(
+        snapshot, inference_in_progress=False,
+        classification={"chunk_id": audio["chunk_id"], "predictions": [{"label_id": "car_horn", "score": 0.0012}]},
+    )
+    app.run()
+    assert "0.0012" in app.get("progress")[0].proto.text
     assert not app.exception
 
 
+def test_monitor_polls_without_rerendering_unchanged_controls(monkeypatch) -> None:
+    initial = MonitoringSnapshot("error", "general", None, None, None, [], error="model error")
+    state = {ui.SNAPSHOT_KEY: initial, ui.VIEW_KEY: ui.VIEWS[0]}
+    heartbeats = []
+    updates = []
+    snapshot = initial
+    controller = SimpleNamespace(heartbeat=lambda: heartbeats.append(True), get_snapshot=lambda: snapshot)
+
+    class Rerun(Exception):
+        pass
+
+    def rerun():
+        raise Rerun
+
+    monkeypatch.setattr(ui.st, "session_state", state)
+    monkeypatch.setattr(ui.st, "rerun", rerun)
+    ui._monitor(controller, updates.append)
+    snapshot = replace(initial, received_windows=1)
+    ui._monitor(controller, updates.append)
+    assert heartbeats == [True, True]
+    assert updates == [initial, snapshot]
+    assert state[ui.SNAPSHOT_KEY] is snapshot
+    snapshot = replace(snapshot, error="different model error")
+    with pytest.raises(Rerun):
+        ui._monitor(controller, updates.append)
+    assert state[ui.SNAPSHOT_KEY].error == "model error"
+    with pytest.raises(Rerun):
+        ui._monitor(controller, updates.append)
+
+
 def test_chart_polling_skips_duplicate_windows_and_clears_on_stop(monkeypatch) -> None:
-    callbacks = []
+    now = 1.0
     plotted = []
     captions = []
     audio = mock_audio_chunk()
     snapshot = MonitoringSnapshot("running", "general", audio, None, None, [])
-    state = {ui.SNAPSHOT_KEY: snapshot}
     placeholder = SimpleNamespace(caption=captions.append, container=nullcontext)
-
-    def fragment(*, run_every):
-        assert run_every == 1.0
-
-        def register(callback):
-            callbacks.append(callback)
-            return callback
-
-        return register
 
     monkeypatch.setattr(ui.st, "caption", lambda text: None)
     monkeypatch.setattr(ui.st, "empty", lambda: placeholder)
-    monkeypatch.setattr(ui.st, "fragment", fragment)
-    monkeypatch.setattr(ui.st, "session_state", state)
+    monkeypatch.setattr(ui, "monotonic", lambda: now)
     monkeypatch.setattr(ui, "_show_signals", lambda item: plotted.append(item.latest_audio["chunk_id"]))
 
-    ui._render_analysis()
-    tick = callbacks[0]
-    tick()
-    tick()
-    state[ui.SNAPSHOT_KEY] = replace(snapshot, latest_audio=dict(audio, chunk_id="next"))
-    tick()
-    tick()
-    state[ui.SNAPSHOT_KEY] = replace(snapshot, status="stopped", latest_audio=None)
-    tick()
-    tick()
+    tick = ui._render_analysis()
+    tick(snapshot)
+    tick(snapshot)
+    now += 0.5
+    tick(replace(snapshot, latest_audio=dict(audio, chunk_id="intermediate")))
+    now += 0.5
+    tick(replace(snapshot, latest_audio=dict(audio, chunk_id="next")))
+    stopped = replace(snapshot, status="stopped", latest_audio=None)
+    tick(stopped)
+    tick(stopped)
     assert plotted == [audio["chunk_id"], "next"]
     assert len(captions) == 2
 

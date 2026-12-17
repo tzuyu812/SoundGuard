@@ -1,7 +1,9 @@
 """以繁體中文呈現監測狀態、警示與訊號。"""
 
-from datetime import UTC, datetime, timedelta, timezone
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 import numpy as np
@@ -72,14 +74,6 @@ STYLES = """
 .sg-high-alert p {margin: 0 0 .4rem;}
 .sg-alert-meta {color: #f6c0c6;}
 .st-key-sg-announcements {position: absolute; width: 1px; height: 1px;}
-.sg-high-alert-new {animation: sg-new-alert 2s ease-out both;}
-@keyframes sg-new-alert {
-    from {box-shadow: 0 0 0 .24rem #f3788060;}
-    to {box-shadow: 0 0 0 0 #f3788000;}
-}
-@media (prefers-reduced-motion: reduce) {
-    .sg-high-alert-new {animation: none;}
-}
 @media (max-width: 700px) {
     .block-container {padding: max(4.15rem, calc(3.75rem + env(safe-area-inset-top))) .75rem 2rem;}
     .sg-intro {padding: .8rem .9rem; border-radius: .9rem;}
@@ -114,20 +108,27 @@ def render() -> None:
     """)
     # 先註冊選單，再執行上方監測區，刷新時選擇仍在本次畫面。
     monitor_area = st.container()
+    # Streamlit 以元素路徑計算 fragment ID，固定在所有條件內容之前。
+    timer_area = st.container()
     view = st.radio("功能區", VIEWS, horizontal=True, key=VIEW_KEY)
     st.session_state[SNAPSHOT_KEY] = snapshot
     with monitor_area:
-        _monitor(controller)
+        _show_monitor(snapshot, controller)
+    refresh_live = refresh_charts = None
     if view == "歷史紀錄":
         _show_history(snapshot, controller)
     elif view == "事件統計":
         _show_statistics(snapshot)
     else:
-        _live_view()
+        refresh_live = _live_view(snapshot)
         if _ANALYSIS_WIDGET not in st.session_state:
             st.session_state[_ANALYSIS_WIDGET] = st.session_state.get(_ANALYSIS_PREFERENCE, False)
         if st.toggle("進階音訊分析", key=_ANALYSIS_WIDGET, on_change=_save_analysis_preference):
-            _render_analysis()
+            refresh_charts = _render_analysis()
+    with timer_area:
+        # 閒置分頁保留相同的 fragment ID，但不排定新的定時請求。
+        monitor = _active_monitor if snapshot.needs_polling else _idle_monitor
+        monitor(controller, refresh_live, refresh_charts)
 
 
 def _save_analysis_preference() -> None:
@@ -135,22 +136,44 @@ def _save_analysis_preference() -> None:
     st.session_state[_ANALYSIS_PREFERENCE] = st.session_state[_ANALYSIS_WIDGET]
 
 
-@st.fragment(run_every=0.5)
-def _monitor(controller: MonitoringController) -> None:
+def _monitor(
+    controller: MonitoringController,
+    refresh_live: Callable[[MonitoringSnapshot], None] | None,
+    refresh_charts: Callable[[MonitoringSnapshot], None] | None = None,
+) -> None:
     heartbeat = getattr(controller, "heartbeat", None)
     if heartbeat is not None:
         heartbeat()
     # 每次只讀一份快照，警示、圖表與統計使用同一時點的資料。
     snapshot = controller.get_snapshot()
-    previous = st.session_state.get(SNAPSHOT_KEY)
-    st.session_state[SNAPSHOT_KEY] = snapshot
-    # 歷史與統計只在事件變更時更新，平常只刷新共用監測區。
-    if (
-        st.session_state.get(VIEW_KEY) in VIEWS[1:]
-        and previous is not None
-        and (previous.recent_events != snapshot.recent_events or previous.pending_events != snapshot.pending_events)
-    ):
+    previous = st.session_state[SNAPSHOT_KEY]
+    history_changed = st.session_state.get(VIEW_KEY) in VIEWS[1:] and (
+        previous.recent_events != snapshot.recent_events or previous.pending_events != snapshot.pending_events
+    )
+    # 控制元件保留在主頁。定時工作只在它們可見的狀態改變時要求重畫。
+    if _monitor_state(previous) != _monitor_state(snapshot) or history_changed:
+        # 整頁重跑完成前仍以畫面上的舊狀態為準，避免重跑被中斷後漏掉更新。
         st.rerun()
+    st.session_state[SNAPSHOT_KEY] = snapshot
+    if refresh_live is not None:
+        refresh_live(snapshot)
+    if refresh_charts is not None:
+        refresh_charts(snapshot)
+
+
+_active_monitor = st.fragment(run_every=0.5)(_monitor)
+_idle_monitor = st.fragment(_monitor)
+
+
+def _monitor_state(snapshot: MonitoringSnapshot) -> tuple:
+    return (
+        snapshot.status, snapshot.startup_phase, snapshot.mode, snapshot.can_start,
+        snapshot.error, snapshot.suppressed_events, _pending_events(snapshot),
+        snapshot.unsaved_events, snapshot.new_high_alerts, snapshot.needs_polling,
+    )
+
+
+def _show_monitor(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:
     # 固定位置在變動的警告區之前，避免錯誤訊息增減時重建播報區。
     with st.container(key="sg-announcements"):
         _announce_high_alerts(snapshot)
@@ -180,10 +203,6 @@ def _monitor(controller: MonitoringController) -> None:
             )
     if snapshot.error:
         st.error(f"監測異常：{snapshot.error}")
-    if snapshot.dropped_blocks:
-        st.warning(f"已有 {snapshot.dropped_blocks} 個音訊區塊因佇列已滿而捨棄。")
-    if snapshot.dropped_windows:
-        st.warning(f"已有 {snapshot.dropped_windows} 個推論視窗因佇列已滿而捨棄。")
     if snapshot.suppressed_events:
         st.warning(
             f"曾有 {snapshot.suppressed_events} 筆模擬事件因歷史已滿且全數待確認而未新增。"
@@ -206,35 +225,64 @@ def _announce_high_alerts(snapshot: MonitoringSnapshot) -> None:
     )
 
 
-@st.fragment(run_every=0.5)
-def _live_view() -> None:
-    # 不依賴圖表，分類可以跟警示同速更新。
-    snapshot: MonitoringSnapshot = st.session_state[SNAPSHOT_KEY]
-    _show_classification(snapshot)
+def _live_view(snapshot: MonitoringSnapshot) -> Callable[[MonitoringSnapshot], None]:
+    st.subheader("聲音辨識結果")
+    # 外部容器縮短時 fragment 不會移除舊的尾端元素，逐欄取代或清除。
+    message = st.empty()
+    bars = [st.empty() for _ in LABEL_NAMES]
+    conclusion = st.empty()
     with st.expander("監測診斷"):
-        elapsed = "—" if snapshot.last_inference_ms is None else f"{snapshot.last_inference_ms:.1f} ms"
-        st.caption(
-            f"收到視窗 {snapshot.received_windows} · 已處理 {snapshot.processed_windows} · "
-            f"空結果 {snapshot.empty_results} · 最近推論 {elapsed}"
+        inference_caption = st.empty()
+        audio_caption = st.empty()
+    last_classification = last_inference = last_audio = None
+
+    def refresh(current: MonitoringSnapshot) -> None:
+        nonlocal last_classification, last_inference, last_audio
+        predictions = current.classification["predictions"] if current.classification else None
+        classification = (
+            current.status, bool(current.received_windows), bool(predictions) and current.inference_in_progress,
+            predictions, current.latest_triggered_alert,
         )
-        st.caption(f"原始音訊區塊遺失 {snapshot.dropped_blocks} · 推論視窗遺失 {snapshot.dropped_windows}")
-        if snapshot.pending_events is not None:
-            st.caption("原始區塊計數來自 A 的佇列；PortAudio overflow 請參考終端警告。")
+        if classification != last_classification:
+            _show_classification(current, message, bars, conclusion)
+            last_classification = classification
+        elapsed = "—" if current.last_inference_ms is None else f"{current.last_inference_ms:.1f} ms"
+        inference = (
+            f"收到視窗 {current.received_windows} · 已處理 {current.processed_windows} · "
+            f"空結果 {current.empty_results} · 最近推論 {elapsed}"
+        )
+        if inference != last_inference:
+            inference_caption.caption(inference)
+            last_inference = inference
+        audio = (
+            f"PortAudio overflow {current.input_overflows} · "
+            f"A 原始佇列丟棄 {current.dropped_blocks} · D 推論視窗丟棄 {current.dropped_windows}"
+        )
+        if audio != last_audio:
+            audio_caption.caption(audio)
+            last_audio = audio
+
+    refresh(snapshot)
+    return refresh
 
 
-def _render_analysis() -> None:
+def _render_analysis() -> Callable[[MonitoringSnapshot], None]:
     st.caption("波形看聲音隨時間的強弱，頻譜看聲音主要集中在哪些頻率。兩張圖使用同一段音訊。")
     plot_area = st.empty()
     plot_area.caption("收到完整音訊後顯示波形與頻譜。")
     last_window = None
 
-    @st.fragment(run_every=1.0)
-    def refresh_charts() -> None:
-        nonlocal last_window
-        snapshot: MonitoringSnapshot = st.session_state[SNAPSHOT_KEY]
+    next_plot = 0.0
+
+    def refresh_charts(snapshot: MonitoringSnapshot) -> None:
+        nonlocal last_window, next_plot
         window_id = snapshot.latest_audio["chunk_id"] if snapshot.latest_audio else None
         if window_id == last_window:
             return
+        now = monotonic()
+        if window_id is not None and now < next_plot:
+            return
+        next_plot = now + 1.0 if window_id is not None else 0.0
         last_window = window_id
         # 固定位置保留上一張圖，直到新視窗到達或監測停止。
         if window_id is None:
@@ -243,7 +291,7 @@ def _render_analysis() -> None:
             with plot_area.container():
                 _show_signals(snapshot)
 
-    refresh_charts()
+    return refresh_charts
 
 
 def _show_alerts(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:
@@ -271,7 +319,7 @@ def _show_alerts(snapshot: MonitoringSnapshot, controller: MonitoringController)
     level = event["level"]
     label = LABEL_NAMES[event["label_id"]]
     with st.container(border=True):
-        _show_event_card(event, snapshot.status == "running")
+        _show_event_card(event)
         if event["event_id"] in unsaved_ids:
             st.warning("這筆即時警示尚未儲存。儲存成功前不會加入歷史，也不能確認。")
         else:
@@ -294,25 +342,22 @@ def _pending_events(snapshot: MonitoringSnapshot) -> list[AlertEvent]:
     return [event for event in snapshot.recent_events if event["status"] == "active"]
 
 
-def _show_event_card(event: AlertEvent, running: bool) -> None:
+def _show_event_card(event: AlertEvent) -> None:
     level = event["level"]
     label = LABEL_NAMES[event["label_id"]]
     detail = f"偵測時間 {_local_time(event['detected_at'])} · {MODE_NAMES[event['mode']]}情境"
     message = f"**{LEVEL_NAMES[level]}｜{label}**\n\n{detail}"
     if level == "high":
-        _show_high_alert(event, label, detail, running)
+        _show_high_alert(event, label, detail)
     elif level == "medium":
         st.warning(message, icon="⚠️")
     else:
         st.info(message, icon="ℹ️")
 
 
-def _show_high_alert(event: AlertEvent, label: str, detail: str, running: bool) -> None:
-    # 只有剛出現的警示加外框動畫，舊警示保持靜止。
-    age = (datetime.now(UTC) - event["detected_at"]).total_seconds()
-    animation = " sg-high-alert-new" if running and 0 <= age < 2 else ""
+def _show_high_alert(event: AlertEvent, label: str, detail: str) -> None:
     st.html(f"""
-        <section class="sg-high-alert{animation}" aria-label="高危險警示">
+        <section class="sg-high-alert" aria-label="高危險警示">
             <p><span aria-hidden="true">🚨</span> <strong>高危險</strong></p>
             <h3>{label}</h3>
             <p class="sg-alert-meta">{detail}</p>
@@ -321,27 +366,34 @@ def _show_high_alert(event: AlertEvent, label: str, detail: str, running: bool) 
     """)
 
 
-def _show_classification(snapshot: MonitoringSnapshot) -> None:
-    st.subheader("聲音辨識結果")
+def _show_classification(snapshot: MonitoringSnapshot, message, bars, conclusion) -> None:
+    predictions = snapshot.classification["predictions"] if snapshot.classification else []
     if snapshot.status != "running":
-        st.caption("監測開始後顯示即時分類結果。")
-        return
-    if snapshot.classification is None:
+        message.caption("監測開始後顯示即時分類結果。")
+        predictions = []
+    elif snapshot.classification is None:
         if snapshot.received_windows:
-            st.caption("已收到完整音訊視窗，等待推論結果。")
+            message.caption("已收到完整音訊視窗，等待推論結果。")
         else:
-            st.caption("等待第一個完整音訊視窗。")
-        return
-    if snapshot.inference_in_progress:
-        st.caption("下一個視窗正在推論，以下顯示上一筆結果。")
-    predictions = snapshot.classification["predictions"]
-    if not predictions:
-        st.caption("最近一筆推論已完成，沒有辨識到目標聲音。")
-        return
-    for item in predictions:
-        st.progress(item["score"], text=f"{LABEL_NAMES[item['label_id']]} · 分類分數 {item['score']:.2f}")
-    if not snapshot.latest_triggered_alert:
-        st.caption("已取得辨識結果，這個視窗尚未觸發新警示。")
+            message.caption("等待第一個完整音訊視窗。")
+    elif not predictions:
+        message.caption("最近一筆推論已完成，沒有辨識到目標聲音。")
+    elif snapshot.inference_in_progress:
+        message.caption("下一個視窗正在推論，以下顯示上一筆結果。")
+    else:
+        message.empty()
+    for index, bar in enumerate(bars):
+        if index >= len(predictions):
+            bar.empty()
+            continue
+        item = predictions[index]
+        score = item["score"]
+        displayed = f"{score:.2g}" if 0 < score < 0.005 else f"{score:.2f}"
+        bar.progress(score, text=f"{LABEL_NAMES[item['label_id']]} · 分類分數 {displayed}")
+    if predictions and not snapshot.latest_triggered_alert:
+        conclusion.caption("已取得辨識結果，這個視窗尚未觸發新警示。")
+    else:
+        conclusion.empty()
 
 
 def _show_signals(snapshot: MonitoringSnapshot) -> None:
