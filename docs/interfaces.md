@@ -45,25 +45,31 @@ E 負責 `events` 表。鍵值和欄名與 `AlertEvent` 對應。
 
 | 模組 | 呼叫方式 |
 | --- | --- |
-| A | `start_capture(on_chunk: Callable[[AudioChunk], None]) -> None` 與 `stop_capture() -> None`。由 A 的前處理端交付完整視窗。另提供純函式 `compute_spectrum(chunk: AudioChunk) -> tuple[NDArray[np.float32], NDArray[np.float32]]`，可直接用音訊 fixture 開發與測試。 |
-| B | `load_model() -> None` 載入一次。 `classify(chunk: AudioChunk) -> ClassificationResult` 處理單一視窗。 |
-| C | `evaluate(result: ClassificationResult, mode: Mode, detected_at: datetime) -> list[AlertEvent]` 回傳零或多筆新事件。 `acknowledge(event_id: str, at: datetime) -> AlertEvent | None` 確認事件，未知 ID 回傳 `None`。 |
+| A | D 以 `AudioCapture(on_error=..., on_gap=...)` 接收背景前處理視窗及斷點。使用 `start(on_chunk)`、`stop() -> ReleaseResult`、`last_release_result`、`device_released`、`input_overflows` 及 `dropped_blocks`；頻譜使用 `compute_spectrum(chunk)`。裝置及模式採用 A 的環境變數設定。 |
+| B | D 取得麥克風鎖後，在背景呼叫 `classifier.load_model()`、`classifier.classify(chunk)`。同一 Python 程序的控制器共用 B 的預設模型，音訊、警示引擎及畫面狀態仍分屬各工作階段。啟動程序前以 `SOUNDGUARD_YAMNET_MODEL_DIR` 指定本機 SavedModel。 |
+| C | `AlertEngine.evaluate(result, mode, detected_at)` 回傳零或多筆新事件。D 在斷點呼叫 `AlertEngine.break_continuity()` 清除連擊，保留冷卻及既有事件。正式模式以 E 回傳的已提交資料為確認依據。 |
 | D | `render() -> None` 由 `app.py` 呼叫。畫面送出操作並讀取下文的監測快照，可先以提供同一組介面的 Mock 開發。 |
-| E | `save_event(event: AlertEvent) -> None` 持久化。 `list_events(limit: int = 100) -> list[AlertEvent]` 依偵測時間由新到舊回傳。 `summarize(events: list[AlertEvent]) -> pandas.DataFrame` 回傳供 Plotly 使用的 `label_id` 和 `count` 欄。 |
+| E | D 的 `SQLiteEventStore` 將同一資料庫路徑傳給 `save_event`、`get_event`、`load_event_snapshot` 及 `acknowledge_event`。E 負責連線與交易。歷史顯示最近 100 筆，待確認清單保留所有未確認事件，類別統計由 E 的 `summarize(events)` 整理。 |
 
 A、B、C、E 透過契約交換資料，依序為 A → B → C → E。應用入口負責接線，各功能模組只匯入必要的共用型別，避免彼此循環匯入。
+
+A 在重置重取樣與視窗緩衝後，依序呼叫 `on_gap` 及斷點後的 `on_chunk`。D 將旗標附在斷點後第一個入列視窗，消費端於警示判斷前呼叫 `break_continuity()`。D 的推論佇列只保留最新兩窗，丟棄最舊視窗時會標記下一個保留視窗。時間戳異常仍是斷點的防護條件。診斷計數可先於相應視窗出現，因此不拿全域計數決定斷點順序。
 
 D 從快照的 `latest_audio` 取得最近的 `AudioChunk`，以樣本索引除以 `sample_rate_hz` 取得相對秒數。若需要減少 Plotly 資料量，時間和振幅使用同一組索引降採樣。頻譜在背景用同一個音訊視窗計算，結果依序為 `frequencies_hz` 和 `magnitudes`，兩者皆為等長且值有限的一維 `float32` 陣列。頻率由 0 至 Nyquist 頻率遞增，振幅為非負線性值。尚無頻譜或未啟用時，快照以 `None` 表示。
 
 ## Streamlit 與背景工作
 
-本機 MVP 採單一監測流程。SoundDevice callback 只交付原始音訊區塊，具體的重取樣、切段及推論移到背景工作。使用有界緩衝與非阻塞交付，輸入塞滿時保留較新的資料並累計遺失量。若原始音訊區塊遺失，切段端清除不連續的重疊緩衝。工作執行緒序列化分類、警示決策和確認命令，SQLite 連線由其所屬執行緒開啟和關閉。持久化成功後再發布事件快照。
+本機採單一監測流程。A 依裝置及 `SOUNDGUARD_AUDIO_MODE` 選擇 blocking read 或 callback；兩種模式都先交付原始音訊區塊，再於背景完成重取樣及切段。輸入佇列滿時保留較新的資料並累計丟棄數。D 的工作執行緒序列化分類、警示決策和確認命令，SQLite 連線由其所屬執行緒開啟和關閉。
 
-D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新警示與 Plotly 波形。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制應可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面用狀態回報進度。模型載入失敗、裝置錯誤與資料遺失應在畫面可見。歷史查詢也可由背景定期更新快照，避免畫面等待資料庫。本設計可利用 fragment 的獨立更新能力，實際延遲和裝置釋放在 Demo 電腦驗證。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
+即時警示可先以「尚未儲存」顯示，與已儲存的待確認事件一起按危險等級排序。尚未確認儲存結果的警示無法確認，也不列入歷史。寫入或補寫成功後，D 按 `event_id` 讀取儲存端的最終紀錄，再更新歷史及待確認快照。確認操作同樣以已提交的結果更新畫面，並保留第一次確認時間。真實模式的「重新整理歷史紀錄」會在背景更新已儲存事件和待確認事件。
+
+D 使用固定位置的單一 `st.fragment(run_every=0.5)` 定期送出心跳並讀取最新快照。Real 的 `needs_polling` 與快照一起在鎖內取樣。監測、停止清理或背景讀寫事件期間持續刷新，背景工作結束後保留相同的 fragment 並停用計時器，下一次操作會重新判斷。控制項、狀態或警示有變化時才重畫共用監測區；歷史及統計頁也會在資料變化時重畫。即時分類與診斷只更新有變化的欄位。即時頁開啟進階分析時，圖表共用監測計時器，有新視窗才重繪，定時重繪間隔至少一秒。進階分析開關保留在同一 Session。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面回報進度與異常。歷史查詢由背景工作處理，避免畫面等待資料庫。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
 
 ### UI 與背景工作的最小介面
 
 以下是供整合與 Mock 使用的介面草案。畫面呼叫 `start() -> None`、`stop() -> None`、`set_mode(mode: Mode) -> None` 或 `acknowledge(event_id: str) -> None` 表達操作，背景端處理後以 `get_snapshot() -> MonitoringSnapshot` 回報。畫面呼叫立即返回。已經啟動或正在啟動時再次啟動，以及已停機或正在停止時再次停止，皆不重複建立或關閉資源。停止期間先完成清理，再接受新的啟動。
+
+停止時捨棄尚未進入警示判斷的音訊。已進入警示判斷的事件可完成儲存，之後停止處理新音訊。情境切換從下一個出列的視窗生效，事件保留該次判斷採用的情境。D 在既有 6 秒外層期限內等待 A 的釋放結果。只有 `ReleaseResult` 確認串流關閉、工作執行緒停止、裝置已釋放，且 `device_released` 為真時，才解除程序內的麥克風鎖。清理逾時、`release_failed` 或結果不明時，監測工作結束並回報異常，保留麥克風所有權直到重啟 SoundGuard 的 Python 程序。啟動失敗後若確認已釋放，則可重試。
 
 | 快照欄位 | 格式 |
 | --- | --- |
@@ -71,10 +77,20 @@ D 使用 `@st.fragment(run_every=0.5)` 定期讀取最新快照，更新警示�
 | `mode` | 目前已套用的 `Mode`。 |
 | `latest_audio`、`spectrum` | 分別為最近的 `AudioChunk` 與上述頻譜陣列組。缺少資料時，各自填 `None`。 |
 | `recent_events` | `list[AlertEvent]`，依偵測時間由新到舊排序，無事件時為空清單。 |
+| `pending_events` | 真實模式的所有已儲存待確認事件，不受歷史顯示筆數限制。Mock 使用 `None`，由畫面從模擬歷史取得待確認事件。 |
+| `unsaved_events` | 仍待確認儲存結果的即時警示。 |
 | `dropped_blocks` | `int`，本次監測中因佇列滿而捨棄的原始音訊區塊數。 |
+| `input_overflows` | `int`，本次監測由 PortAudio 回報的輸入 overflow 次數。與 A 原始佇列及 D 推論視窗的丟棄數分開。 |
+| `dropped_windows` | `int`，D 的推論佇列滿時捨棄的完整音訊視窗數，與原始區塊數分開記錄。 |
 | `error` | 供畫面顯示的簡短錯誤訊息 `str`，無錯誤時為 `None`。開發診斷資訊另寫本機日誌。 |
 
-快照各欄對應同一時點，已發佈的資料由 UI 唯讀使用。發生模型、音訊裝置或資料庫的致命錯誤時，停止背景工作並釋放資源，保留錯誤狀態供 UI 顯示，直到使用者重新啟動。佇列容量以原始音訊區塊數設定。A 與整合者在確認 callback 區塊長度後決定上限，並於 12/13 整合時實測延遲及溢位。
+正式模式由跨功能區共用的監測 fragment 每 0.5 秒送出 `heartbeat()`。連續 20 秒未收到刷新時，背景工作呼叫既有停止流程。短暫斷線後若恢復原 Session，可接續監測。逾時後需手動開始。模型正在載入時會取消後續開啟麥克風，載入函式本身會正常返回後結束。
+
+推論期間以 `inference_in_progress` 表示正在處理。新視窗的音訊、頻譜、分類、警示及完成診斷一併發布。新偵測的高危險事件另由 UI 依事件 ID 播報，SQLite 歷史刷新不會重新播報。
+
+背景刷新呼叫 `SQLiteEventStore.load_event_snapshot(limit)`，由 E 的 `events.load_event_snapshot(limit, db_path=...)` 在同一 SQLite 讀取交易取得 `history` 與 `unacknowledged`。D 一次發布兩份清單。其他 Session 若在讀取期間確認事件，本次兩份清單仍會反映同一時間點，下一次刷新可看到新的確認狀態。
+
+快照各欄對應同一時點，已發佈的資料由 UI 唯讀使用。發生模型、音訊裝置或資料庫的致命錯誤時，停止背景工作並清理資源，保留錯誤狀態供 UI 顯示。音訊計數集中在預設收合的「監測診斷」。A 的佇列以原始音訊區塊計數，D 的佇列以完整推論視窗計數。
 
 ## Mock Data
 

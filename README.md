@@ -160,6 +160,23 @@ py -3.11 -m venv .venv
 python -m venv .venv
 ```
 
+Python 本體應安裝在固定位置，避免使用 `%TEMP%` 或 `%LOCALAPPDATA%\Temp` 下的 Python 建立虛擬環境。Windows 清理暫存檔案時可能造成標準庫缺失，導致 Streamlit 或 TensorFlow 無法啟動。
+
+使用 uv 的組員可將 Python 3.11 安裝至 uv 預設的固定目錄（Windows 通常為 `%APPDATA%\uv\python`）。先用 `uv python dir` 確認安裝位置，如有自訂 `UV_PYTHON_INSTALL_DIR`，請確認其指向非暫存目錄。
+
+```powershell
+uv python install 3.11.15 --no-bin
+uv venv --python 3.11.15 --seed .venv
+```
+
+以上建環境指令適用於新環境。若舊環境已損壞，請先備份原本的 `.venv`，再建立新環境及重新安裝下節的依賴。
+
+```powershell
+.\.venv\Scripts\python.exe -c "import sys, codecs, encodings.utf_16_le, ftplib, ssl, sqlite3, asyncio, threading, venv; print(sys.base_prefix); print(codecs.lookup('utf-16-le').name)"
+```
+
+確認輸出的基礎 Python 路徑位於固定目錄，且標準庫皆能載入。
+
 ### 3. 安裝所需套件
 
 開發人員**只需安裝 `requirements-dev.txt`**，它會一併安裝 `requirements.txt` 中的執行依賴。
@@ -198,13 +215,78 @@ TensorFlow Hub 所需的 TF-Keras 版本與 TensorFlow 對齊，並保留提供 
 
 ### 5. 啟動應用程式
 
-待網頁介面模組完成並建立 `app.py` 後，可使用以下指令啟動：
+預設為 Mock 模擬模式，可用合成資料操作介面：
 
 ```powershell
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-目前專案仍處於開發階段，尚未完成的功能可能無法直接執行。
+真實模式使用執行 Python 的電腦所連接的麥克風。請將完整的 YAMNet v1 SavedModel 放在專案的 `models/yamnet/`。該目錄已由 Git 排除，請保留在專案內，供日後重啟使用。
+
+```powershell
+$modelDir = Join-Path (Get-Location) 'models\yamnet'
+foreach ($file in @('saved_model.pb', 'variables\variables.index',
+                    'variables\variables.data-00000-of-00001', 'assets\yamnet_class_map.csv')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $modelDir $file) -PathType Leaf)) {
+        throw "YAMNet 模型不完整，缺少：$file。請補齊 models/yamnet/。"
+    }
+}
+$env:SOUNDGUARD_MODE = 'real'
+$env:SOUNDGUARD_AUDIO_MODE = 'auto'
+$env:SOUNDGUARD_YAMNET_MODEL_DIR = $modelDir
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.fileWatcherType=none --runner.postScriptGC=false
+```
+
+上面的實機驗收指令會關閉開發用的檔案監看及 Streamlit 每輪結束時強制執行的完整垃圾回收，減少載入 TensorFlow 和定時更新時的額外工作。Python 自動回收仍啟用。修改程式後需手動重啟，開發時可移除這兩個選項。
+
+開啟監測台後，按「開始監測」才會載入模型與開啟麥克風。歷史預設儲存在 `data/local/`，可在啟動前用 `SOUNDGUARD_DB_PATH` 指定另一個 SQLite 檔案路徑。要回到 Mock 模式，將 `SOUNDGUARD_MODE` 設為 `mock` 後重啟 Streamlit。
+
+#### 選擇音訊裝置與診斷
+
+在專案根目錄先列出本機音訊裝置，依輸出填入裝置索引或 Host API。以下設定只影響從同一個 PowerShell 啟動的程序。
+
+```powershell
+.\.venv\Scripts\python.exe -m soundguard.audio --list-devices
+# 選用：以實際列出的裝置索引替換下方的值
+# $env:SOUNDGUARD_AUDIO_DEVICE = '9'
+# $env:SOUNDGUARD_AUDIO_HOSTAPI = 'WASAPI'
+.\.venv\Scripts\python.exe -m soundguard.audio --diagnose --duration 5 --gil-stress
+```
+
+| 環境變數 | 設定值 |
+| --- | --- |
+| `SOUNDGUARD_AUDIO_DEVICE` | 裝置索引或名稱。省略時依 A 的預設選擇流程使用裝置，Windows 優先嘗試 WASAPI。 |
+| `SOUNDGUARD_AUDIO_HOSTAPI` | 可指定 `WASAPI`、`MME` 等。若同時指定裝置，兩者必須相符。診斷 CLI 可用 `--device` 與 `--hostapi` 縮小比較範圍。 |
+| `SOUNDGUARD_AUDIO_MODE` | 正式介面預設 `auto`，也可指定 `read` 或 `callback`。以診斷 CLI 比較兩種模式時，CLI 會明確試跑兩種模式。 |
+| `SOUNDGUARD_AUDIO_SAMPLERATE`、`SOUNDGUARD_AUDIO_LATENCY` | 可分別指定輸入取樣率和 `low`、`high` 或秒數。省略時使用 A 的預設策略，交給模型的視窗仍為 16 kHz。 |
+
+真實模式下，在「即時監測 → 監測診斷」可分別查看 PortAudio overflow、A 的原始佇列丟棄及 D 的推論視窗丟棄。五秒診斷只反映短時間的音訊擷取與 GIL 壓力。完整 Streamlit 與 YAMNet 負載需另行驗收。
+
+#### Windows 收音異常排查
+
+若麥克風可以啟動，但播放警報聲時波形微弱或辨識結果持續為空，請先確認 Windows 的輸入設定。
+
+1. 開啟「設定 → 系統 → 音效 → 輸入裝置 → 麥克風排列 → 進階設定 → 音訊增強」，將音訊增強設為「關閉」。不同 Windows 版本或驅動程式的選單名稱可能略有差異。
+2. 確認選到實際使用的麥克風，輸入未靜音，並檢查麥克風音量及 Windows 的輸入測試指示。音訊增強、降噪及語音強化可能抑制非人聲的環境聲音，影響危險聲音辨識。
+3. 停止網站監測後，使用 `soundguard.audio` 診斷 CLI 比較 MME 與 WASAPI。裝置索引因電腦而異，請以實際清單為準。
+
+```powershell
+.\.venv\Scripts\python.exe -m soundguard.audio --list-devices
+.\.venv\Scripts\python.exe -m soundguard.audio --diagnose --hostapi MME --duration 5
+.\.venv\Scripts\python.exe -m soundguard.audio --diagnose --hostapi WASAPI --duration 5
+```
+
+如 MME 收音較適合目前裝置，可在正式啟動指令之前設定 `$env:SOUNDGUARD_AUDIO_HOSTAPI = 'MME'`，也可依裝置清單設定 `SOUNDGUARD_AUDIO_DEVICE`。切換裝置前請停止監測並重新啟動 Streamlit。若同時指定兩個設定，請確認裝置與 Host API 相符。
+
+關閉音訊增強後，已有 Windows MME 實機測試成功辨識煙霧警報器並觸發高危險警示。不同裝置及環境仍需分別測試，分類分數也不能直接解讀為模型準確率。
+
+#### 實體麥克風驗收
+
+先確認播放裝置確實能出聲，或用另一台裝置在麥克風附近播放。監測使用麥克風，不會直接讀取 Windows 播放的音訊。若「監測診斷」的已處理視窗與空結果一起增加，請開啟「進階音訊分析」，比較播放前後的峰值和 RMS。若兩者都沒有明顯變化，請先檢查輸出靜音、耳機、輸入裝置及麥克風硬體開關。
+
+同一程序中的分頁共用已載入的模型。切換模型路徑後請重新啟動 Streamlit。換分頁前先按「停止監測」並等候「已停止」，可避免等待舊分頁的心跳逾時。
+
+如要隔離驗收事件，先設定 `$env:SOUNDGUARD_DB_PATH = Join-Path $env:TEMP ('soundguard-demo-' + [guid]::NewGuid() + '.sqlite3')`，再用上面的真實模式指令啟動。開始監測後播放已準備的短音檔，確認分類與警示、歷史及確認狀態，再停止並重新啟動一次。最後關閉正在監測的分頁，等待 20 秒心跳寬限及裝置清理，在新分頁確認能再次啟動。若 UI 回報裝置釋放不明，先停止並重啟整個 Python 程序。
 
 ### 6. YAMNet 模型設定
 
@@ -218,7 +300,9 @@ $env:TFHUB_CACHE_DIR = Join-Path (Get-Location) 'models'
 
 讓下載的模型使用已被 Git 排除的本機目錄 `models/`。
 
-模型以官方教學的 YAMNet v1 為基準，並規劃支援從本機 SavedModel 路徑載入，以便進行離線 Demo。
+模型以官方教學的 YAMNet v1 為基準。若已下載，請保留完整 SavedModel 目錄（含 `saved_model.pb`、`variables/` 和類別表資源），並將 `SOUNDGUARD_YAMNET_MODEL_DIR` 指向該目錄。B 會直接讀取本機模型。沿用此設定執行 `.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider`，會以合成音訊與暫存 SQLite 執行正式接線測試。未指定本機模型的環境會略過這項測試。
+
+Windows 若出現 TensorFlow 的 `access violation` 診斷，請一併確認 Python 程序是否仍在執行、能否完成推論及測試退出碼。整合測試曾印出這類診斷，仍完成推論並以退出碼 `0` 結束。若程序實際中止，請保留當時的診斷與退出碼。
 
 參考：[官方 YAMNet 教學](https://www.tensorflow.org/hub/tutorials/yamnet)
 
@@ -343,6 +427,7 @@ PR 須經至少一位其他組員 Review，確認無問題後再合併。
 - Python 虛擬環境。
 - 本機 AI 模型及快取。
 - 本機 SQLite 資料庫。
+- 診斷輸出 CSV（預設放在 `diag_out/`），以及可能含私人環境資訊的其他診斷資料。
 
 相關檔案已透過 `.gitignore` 設定排除規則，但提交前仍應確認 Git 暫存區內容。
 
