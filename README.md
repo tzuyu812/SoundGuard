@@ -160,6 +160,23 @@ py -3.11 -m venv .venv
 python -m venv .venv
 ```
 
+Python 本體應安裝在固定位置，避免使用 `%TEMP%` 或 `%LOCALAPPDATA%\Temp` 下的 Python 建立虛擬環境。Windows 清理暫存檔案時可能造成標準庫缺失，導致 Streamlit 或 TensorFlow 無法啟動。
+
+使用 uv 的組員可將 Python 3.11 安裝至 uv 預設的固定目錄（Windows 通常為 `%APPDATA%\uv\python`）。先用 `uv python dir` 確認安裝位置，如有自訂 `UV_PYTHON_INSTALL_DIR`，請確認其指向非暫存目錄。
+
+```powershell
+uv python install 3.11.15 --no-bin
+uv venv --python 3.11.15 --seed .venv
+```
+
+以上建環境指令適用於新環境。若舊環境已損壞，請先備份原本的 `.venv`，再建立新環境及重新安裝下節的依賴。
+
+```powershell
+.\.venv\Scripts\python.exe -c "import sys, codecs, encodings.utf_16_le, ftplib, ssl, sqlite3, asyncio, threading, venv; print(sys.base_prefix); print(codecs.lookup('utf-16-le').name)"
+```
+
+確認輸出的基礎 Python 路徑位於固定目錄，且標準庫皆能載入。
+
 ### 3. 安裝所需套件
 
 開發人員**只需安裝 `requirements-dev.txt`**，它會一併安裝 `requirements.txt` 中的執行依賴。
@@ -244,6 +261,24 @@ $env:SOUNDGUARD_YAMNET_MODEL_DIR = $modelDir
 | `SOUNDGUARD_AUDIO_SAMPLERATE`、`SOUNDGUARD_AUDIO_LATENCY` | 可分別指定輸入取樣率和 `low`、`high` 或秒數。省略時使用 A 的預設策略，交給模型的視窗仍為 16 kHz。 |
 
 真實模式下，在「即時監測 → 監測診斷」可分別查看 PortAudio overflow、A 的原始佇列丟棄及 D 的推論視窗丟棄。五秒診斷只反映短時間的音訊擷取與 GIL 壓力。完整 Streamlit 與 YAMNet 負載需另行驗收。
+
+#### Windows 收音異常排查
+
+若麥克風可以啟動，但播放警報聲時波形微弱或辨識結果持續為空，請先確認 Windows 的輸入設定。
+
+1. 開啟「設定 → 系統 → 音效 → 輸入裝置 → 麥克風排列 → 進階設定 → 音訊增強」，將音訊增強設為「關閉」。不同 Windows 版本或驅動程式的選單名稱可能略有差異。
+2. 確認選到實際使用的麥克風，輸入未靜音，並檢查麥克風音量及 Windows 的輸入測試指示。音訊增強、降噪及語音強化可能抑制非人聲的環境聲音，影響危險聲音辨識。
+3. 停止網站監測後，使用 `soundguard.audio` 診斷 CLI 比較 MME 與 WASAPI。裝置索引因電腦而異，請以實際清單為準。
+
+```powershell
+.\.venv\Scripts\python.exe -m soundguard.audio --list-devices
+.\.venv\Scripts\python.exe -m soundguard.audio --diagnose --hostapi MME --duration 5
+.\.venv\Scripts\python.exe -m soundguard.audio --diagnose --hostapi WASAPI --duration 5
+```
+
+如 MME 收音較適合目前裝置，可在正式啟動指令之前設定 `$env:SOUNDGUARD_AUDIO_HOSTAPI = 'MME'`，也可依裝置清單設定 `SOUNDGUARD_AUDIO_DEVICE`。切換裝置前請停止監測並重新啟動 Streamlit。若同時指定兩個設定，請確認裝置與 Host API 相符。
+
+關閉音訊增強後，已有 Windows MME 實機測試成功辨識煙霧警報器並觸發高危險警示。不同裝置及環境仍需分別測試，分類分數也不能直接解讀為模型準確率。
 
 #### 實體麥克風驗收
 
@@ -392,6 +427,7 @@ PR 須經至少一位其他組員 Review，確認無問題後再合併。
 - Python 虛擬環境。
 - 本機 AI 模型及快取。
 - 本機 SQLite 資料庫。
+- 診斷輸出 CSV（預設放在 `diag_out/`），以及可能含私人環境資訊的其他診斷資料。
 
 相關檔案已透過 `.gitignore` 設定排除規則，但提交前仍應確認 Git 暫存區內容。
 

@@ -229,6 +229,7 @@ __marimo__/
 /recordings/
 /models/
 /data/local/
+/diag_out/
 *.wav
 *.flac
 *.mp3
