@@ -173,13 +173,18 @@ def test_classification_states_and_quiet_audio_readout() -> None:
     assert not app.exception
 
 
-def test_monitor_polls_without_rerendering_unchanged_controls(monkeypatch) -> None:
-    initial = MonitoringSnapshot("error", "general", None, None, None, [], error="model error")
-    state = {ui.SNAPSHOT_KEY: initial, ui.VIEW_KEY: ui.VIEWS[0]}
+def test_monitor_only_requests_full_rerun_when_polling_changes(monkeypatch):
+    initial = MonitoringSnapshot("running", "general", None, None, None, [], pending_events=[])
+    current = replace(initial, error="new alert", received_windows=1)
+    state = {"sg-render-generation": "first",
+             ui.VIEW_KEY: "歷史紀錄", ui._VIEW_PREFERENCE: "即時監測"}
+    reads = []
     heartbeats = []
-    updates = []
-    snapshot = initial
-    controller = SimpleNamespace(heartbeat=lambda: heartbeats.append(True), get_snapshot=lambda: snapshot)
+    rendered = []
+    controller = SimpleNamespace(
+        heartbeat=lambda: heartbeats.append(True),
+        get_snapshot=lambda: reads.append(True) or current,
+    )
 
     class Rerun(Exception):
         pass
@@ -189,46 +194,55 @@ def test_monitor_polls_without_rerendering_unchanged_controls(monkeypatch) -> No
 
     monkeypatch.setattr(ui.st, "session_state", state)
     monkeypatch.setattr(ui.st, "rerun", rerun)
-    ui._monitor(controller, updates.append)
-    snapshot = replace(initial, received_windows=1)
-    ui._monitor(controller, updates.append)
-    assert heartbeats == [True, True]
-    assert updates == [initial, snapshot]
-    assert state[ui.SNAPSHOT_KEY] is snapshot
-    snapshot = replace(snapshot, error="different model error")
+    monkeypatch.setattr(ui.st, "container", nullcontext)
+    monkeypatch.setattr(ui.st, "radio", lambda *args, **kwargs: ui.VIEWS[0])
+    monkeypatch.setattr(ui.st, "toggle", lambda *args, **kwargs: False)
+    monkeypatch.setattr(ui, "_show_monitor", lambda snapshot, controller: rendered.append(snapshot))
+    monkeypatch.setattr(ui, "_live_view", lambda snapshot: None)
+
+    ui._monitor(controller, initial, "first")
+    assert reads == [] and rendered == [initial]
+    assert state[ui.VIEW_KEY] == "即時監測"
+    ui._monitor(controller, initial, "first")
+    assert reads == [True] and rendered[-1] == current
+    current = replace(current, status="stopped", needs_polling=False)
     with pytest.raises(Rerun):
-        ui._monitor(controller, updates.append)
-    assert state[ui.SNAPSHOT_KEY].error == "model error"
-    with pytest.raises(Rerun):
-        ui._monitor(controller, updates.append)
+        ui._monitor(controller, initial, "first")
+    state["sg-render-generation"] = "second"
+    ui._monitor(controller, initial, "first")
+    assert reads == [True, True]
+    assert len(heartbeats) == 3
 
 
-def test_chart_polling_skips_duplicate_windows_and_clears_on_stop(monkeypatch) -> None:
+def test_polling_tracks_mock_monitoring_and_real_background_work():
+    stopped = MonitoringSnapshot("stopped", "general", None, None, None, [])
+    assert not ui._needs_polling(stopped)
+    assert ui._needs_polling(replace(stopped, status="running"))
+    real = replace(stopped, pending_events=[], needs_polling=False)
+    assert not ui._needs_polling(real)
+    # 歷史讀取或確認可能在停止監測後執行，仍必須更新結果。
+    assert ui._needs_polling(replace(real, needs_polling=True))
+
+
+def test_chart_polling_keeps_one_window_per_second_and_clears_on_stop(monkeypatch):
     now = 1.0
     plotted = []
-    captions = []
     audio = mock_audio_chunk()
     snapshot = MonitoringSnapshot("running", "general", audio, None, None, [])
-    placeholder = SimpleNamespace(caption=captions.append, container=nullcontext)
-
+    state = {}
+    monkeypatch.setattr(ui.st, "session_state", state)
     monkeypatch.setattr(ui.st, "caption", lambda text: None)
-    monkeypatch.setattr(ui.st, "empty", lambda: placeholder)
     monkeypatch.setattr(ui, "monotonic", lambda: now)
     monkeypatch.setattr(ui, "_show_signals", lambda item: plotted.append(item.latest_audio["chunk_id"]))
 
-    tick = ui._render_analysis()
-    tick(snapshot)
-    tick(snapshot)
+    ui._render_analysis(snapshot)
     now += 0.5
-    tick(replace(snapshot, latest_audio=dict(audio, chunk_id="intermediate")))
+    ui._render_analysis(replace(snapshot, latest_audio=dict(audio, chunk_id="intermediate")))
     now += 0.5
-    tick(replace(snapshot, latest_audio=dict(audio, chunk_id="next")))
-    stopped = replace(snapshot, status="stopped", latest_audio=None)
-    tick(stopped)
-    tick(stopped)
-    assert plotted == [audio["chunk_id"], "next"]
-    assert len(captions) == 2
-
+    ui._render_analysis(replace(snapshot, latest_audio=dict(audio, chunk_id="next")))
+    ui._render_analysis(replace(snapshot, status="stopped", latest_audio=None))
+    assert plotted == [audio["chunk_id"], audio["chunk_id"], "next"]
+    assert "sg-chart-snapshot" not in state
 
 def test_downsampling_keeps_narrow_peaks() -> None:
     values = np.zeros(15600, dtype=np.float32)

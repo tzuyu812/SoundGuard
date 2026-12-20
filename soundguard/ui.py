@@ -1,6 +1,5 @@
 """以繁體中文呈現監測狀態、警示與訊號。"""
 
-from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
@@ -38,6 +37,7 @@ STARTUP_NAMES = {
 }
 VIEWS = ("即時監測", "歷史紀錄", "事件統計")
 VIEW_KEY = "sg-view"
+_VIEW_PREFERENCE = "sg-view-preference"
 SNAPSHOT_KEY = "sg-snapshot"
 TAIPEI = timezone(timedelta(hours=8))
 
@@ -96,6 +96,8 @@ STYLES = """
 def render() -> None:
     controller: MonitoringController = st.session_state["soundguard_controller"]
     snapshot = controller.get_snapshot()
+    # 先標記新一輪版面，讓被中斷的舊 fragment 不再寫入舊版面。
+    st.session_state["sg-render-generation"] = uuid4().hex
     mock = snapshot.pending_events is None
     badge = "Mock 模擬模式 · 未使用麥克風" if mock else "真實監測模式 · 本機麥克風"
     st.html(STYLES)
@@ -106,71 +108,71 @@ def render() -> None:
             <p>環境聲音監測 · 以視覺警示掌握周遭狀況</p>
         </section>
     """)
-    # 先註冊選單，再執行上方監測區，刷新時選擇仍在本次畫面。
-    monitor_area = st.container()
-    # Streamlit 以元素路徑計算 fragment ID，固定在所有條件內容之前。
-    timer_area = st.container()
-    view = st.radio("功能區", VIEWS, horizontal=True, key=VIEW_KEY)
+    # 唯一的 fragment 自行建立並更新所有互動元素，沒有外部 placeholder。
+    with st.container(key="sg-dashboard"):
+        monitor = _active_monitor if _needs_polling(snapshot) else _idle_monitor
+        monitor(controller, snapshot, st.session_state["sg-render-generation"])
+
+
+def _needs_polling(snapshot: MonitoringSnapshot) -> bool:
+    if snapshot.pending_events is None:
+        return snapshot.status == "running"
+    return snapshot.needs_polling
+
+
+def _monitor(controller: MonitoringController, initial: MonitoringSnapshot, generation: str) -> None:
+    if st.session_state.get("sg-render-generation") != generation:
+        return
+    heartbeat = getattr(controller, "heartbeat", None)
+    if heartbeat is not None:
+        heartbeat()
+    # 首次完成原快照的版面，後續 fragment rerun 才讀取新快照。
+    first = st.session_state.get("sg-rendered-generation") != generation
+    snapshot = initial if first else controller.get_snapshot()
+    if not first and _needs_polling(snapshot) != _needs_polling(initial):
+        # 只有開始或結束背景工作時才整頁重跑，以切換 auto-rerun 定時器。
+        st.rerun()
     st.session_state[SNAPSHOT_KEY] = snapshot
+    monitor_area = st.container()
+    if first:
+        # 完整重跑可能丟棄前一輪 widget 狀態。明確同步 radio 的選取值，
+        # 避免瀏覽器仍選中舊頁面，後端卻使用預設頁面。
+        st.session_state[VIEW_KEY] = st.session_state.get(
+            _VIEW_PREFERENCE, st.session_state.get(VIEW_KEY, VIEWS[0])
+        )
+    view = st.radio("功能區", VIEWS, horizontal=True, key=VIEW_KEY,
+                    on_change=_save_view_preference)
     with monitor_area:
         _show_monitor(snapshot, controller)
-    refresh_live = refresh_charts = None
     if view == "歷史紀錄":
+        st.session_state.pop("sg-chart-snapshot", None)
         _show_history(snapshot, controller)
     elif view == "事件統計":
+        st.session_state.pop("sg-chart-snapshot", None)
         _show_statistics(snapshot)
     else:
-        refresh_live = _live_view(snapshot)
+        _live_view(snapshot)
         if _ANALYSIS_WIDGET not in st.session_state:
             st.session_state[_ANALYSIS_WIDGET] = st.session_state.get(_ANALYSIS_PREFERENCE, False)
         if st.toggle("進階音訊分析", key=_ANALYSIS_WIDGET, on_change=_save_analysis_preference):
-            refresh_charts = _render_analysis()
-    with timer_area:
-        # 閒置分頁保留相同的 fragment ID，但不排定新的定時請求。
-        monitor = _active_monitor if snapshot.needs_polling else _idle_monitor
-        monitor(controller, refresh_live, refresh_charts)
+            _render_analysis(snapshot)
+        else:
+            st.session_state.pop("sg-chart-snapshot", None)
+    st.session_state["sg-rendered-generation"] = generation
+
+
+# 兩個包裝器使用相同函式及容器路徑，只有定時器設定不同。
+_active_monitor = st.fragment(run_every=0.5)(_monitor)
+_idle_monitor = st.fragment(_monitor)
+
+
+def _save_view_preference() -> None:
+    st.session_state[_VIEW_PREFERENCE] = st.session_state[VIEW_KEY]
 
 
 def _save_analysis_preference() -> None:
     # 切頁會移除 Widget 的狀態，偏好另外存在本次 Session。
     st.session_state[_ANALYSIS_PREFERENCE] = st.session_state[_ANALYSIS_WIDGET]
-
-
-def _monitor(
-    controller: MonitoringController,
-    refresh_live: Callable[[MonitoringSnapshot], None] | None,
-    refresh_charts: Callable[[MonitoringSnapshot], None] | None = None,
-) -> None:
-    heartbeat = getattr(controller, "heartbeat", None)
-    if heartbeat is not None:
-        heartbeat()
-    # 每次只讀一份快照，警示、圖表與統計使用同一時點的資料。
-    snapshot = controller.get_snapshot()
-    previous = st.session_state[SNAPSHOT_KEY]
-    history_changed = st.session_state.get(VIEW_KEY) in VIEWS[1:] and (
-        previous.recent_events != snapshot.recent_events or previous.pending_events != snapshot.pending_events
-    )
-    # 控制元件保留在主頁。定時工作只在它們可見的狀態改變時要求重畫。
-    if _monitor_state(previous) != _monitor_state(snapshot) or history_changed:
-        # 整頁重跑完成前仍以畫面上的舊狀態為準，避免重跑被中斷後漏掉更新。
-        st.rerun()
-    st.session_state[SNAPSHOT_KEY] = snapshot
-    if refresh_live is not None:
-        refresh_live(snapshot)
-    if refresh_charts is not None:
-        refresh_charts(snapshot)
-
-
-_active_monitor = st.fragment(run_every=0.5)(_monitor)
-_idle_monitor = st.fragment(_monitor)
-
-
-def _monitor_state(snapshot: MonitoringSnapshot) -> tuple:
-    return (
-        snapshot.status, snapshot.startup_phase, snapshot.mode, snapshot.can_start,
-        snapshot.error, snapshot.suppressed_events, _pending_events(snapshot),
-        snapshot.unsaved_events, snapshot.new_high_alerts, snapshot.needs_polling,
-    )
 
 
 def _show_monitor(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:
@@ -225,73 +227,40 @@ def _announce_high_alerts(snapshot: MonitoringSnapshot) -> None:
     )
 
 
-def _live_view(snapshot: MonitoringSnapshot) -> Callable[[MonitoringSnapshot], None]:
+def _live_view(snapshot: MonitoringSnapshot) -> None:
     st.subheader("聲音辨識結果")
-    # 外部容器縮短時 fragment 不會移除舊的尾端元素，逐欄取代或清除。
     message = st.empty()
     bars = [st.empty() for _ in LABEL_NAMES]
     conclusion = st.empty()
+    _show_classification(snapshot, message, bars, conclusion)
     with st.expander("監測診斷"):
-        inference_caption = st.empty()
-        audio_caption = st.empty()
-    last_classification = last_inference = last_audio = None
-
-    def refresh(current: MonitoringSnapshot) -> None:
-        nonlocal last_classification, last_inference, last_audio
-        predictions = current.classification["predictions"] if current.classification else None
-        classification = (
-            current.status, bool(current.received_windows), bool(predictions) and current.inference_in_progress,
-            predictions, current.latest_triggered_alert,
+        elapsed = "—" if snapshot.last_inference_ms is None else f"{snapshot.last_inference_ms:.1f} ms"
+        st.caption(
+            f"收到視窗 {snapshot.received_windows} · 已處理 {snapshot.processed_windows} · "
+            f"空結果 {snapshot.empty_results} · 最近推論 {elapsed}"
         )
-        if classification != last_classification:
-            _show_classification(current, message, bars, conclusion)
-            last_classification = classification
-        elapsed = "—" if current.last_inference_ms is None else f"{current.last_inference_ms:.1f} ms"
-        inference = (
-            f"收到視窗 {current.received_windows} · 已處理 {current.processed_windows} · "
-            f"空結果 {current.empty_results} · 最近推論 {elapsed}"
+        st.caption(
+            f"PortAudio overflow {snapshot.input_overflows} · "
+            f"A 原始佇列丟棄 {snapshot.dropped_blocks} · D 推論視窗丟棄 {snapshot.dropped_windows}"
         )
-        if inference != last_inference:
-            inference_caption.caption(inference)
-            last_inference = inference
-        audio = (
-            f"PortAudio overflow {current.input_overflows} · "
-            f"A 原始佇列丟棄 {current.dropped_blocks} · D 推論視窗丟棄 {current.dropped_windows}"
-        )
-        if audio != last_audio:
-            audio_caption.caption(audio)
-            last_audio = audio
-
-    refresh(snapshot)
-    return refresh
 
 
-def _render_analysis() -> Callable[[MonitoringSnapshot], None]:
+def _render_analysis(snapshot: MonitoringSnapshot) -> None:
     st.caption("波形看聲音隨時間的強弱，頻譜看聲音主要集中在哪些頻率。兩張圖使用同一段音訊。")
-    plot_area = st.empty()
-    plot_area.caption("收到完整音訊後顯示波形與頻譜。")
-    last_window = None
-
-    next_plot = 0.0
-
-    def refresh_charts(snapshot: MonitoringSnapshot) -> None:
-        nonlocal last_window, next_plot
-        window_id = snapshot.latest_audio["chunk_id"] if snapshot.latest_audio else None
-        if window_id == last_window:
-            return
-        now = monotonic()
-        if window_id is not None and now < next_plot:
-            return
-        next_plot = now + 1.0 if window_id is not None else 0.0
-        last_window = window_id
-        # 固定位置保留上一張圖，直到新視窗到達或監測停止。
-        if window_id is None:
-            plot_area.caption("收到完整音訊後顯示波形與頻譜。")
-        else:
-            with plot_area.container():
-                _show_signals(snapshot)
-
-    return refresh_charts
+    if snapshot.latest_audio is None:
+        st.session_state.pop("sg-chart-snapshot", None)
+        st.caption("收到完整音訊後顯示波形與頻譜。")
+        return
+    now = monotonic()
+    cached = st.session_state.get("sg-chart-snapshot")
+    # Fragment 每次建立完整圖表區，圖表資料仍以每秒最多一個新視窗更新。
+    if cached is None or (
+        cached[1].latest_audio["chunk_id"] != snapshot.latest_audio["chunk_id"]
+        and now - cached[0] >= 1.0
+    ):
+        cached = (now, snapshot)
+        st.session_state["sg-chart-snapshot"] = cached
+    _show_signals(cached[1])
 
 
 def _show_alerts(snapshot: MonitoringSnapshot, controller: MonitoringController) -> None:

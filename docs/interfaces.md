@@ -63,7 +63,7 @@ D 從快照的 `latest_audio` 取得最近的 `AudioChunk`，以樣本索引除�
 
 即時警示可先以「尚未儲存」顯示，與已儲存的待確認事件一起按危險等級排序。尚未確認儲存結果的警示無法確認，也不列入歷史。寫入或補寫成功後，D 按 `event_id` 讀取儲存端的最終紀錄，再更新歷史及待確認快照。確認操作同樣以已提交的結果更新畫面，並保留第一次確認時間。真實模式的「重新整理歷史紀錄」會在背景更新已儲存事件和待確認事件。
 
-D 使用固定位置的單一 `st.fragment(run_every=0.5)` 定期送出心跳並讀取最新快照。Real 的 `needs_polling` 與快照一起在鎖內取樣。監測、停止清理或背景讀寫事件期間持續刷新，背景工作結束後保留相同的 fragment 並停用計時器，下一次操作會重新判斷。控制項、狀態或警示有變化時才重畫共用監測區；歷史及統計頁也會在資料變化時重畫。即時分類與診斷只更新有變化的欄位。即時頁開啟進階分析時，圖表共用監測計時器，有新視窗才重繪，定時重繪間隔至少一秒。進階分析開關保留在同一 Session。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面回報進度與異常。歷史查詢由背景工作處理，避免畫面等待資料庫。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
+D 使用固定位置及固定函式身分的單一 `st.fragment(run_every=0.5)` 定期送出心跳並讀取最新快照。Real 的 `needs_polling` 與快照一起在鎖內取樣。監測、停止清理或背景讀寫事件期間持續刷新，背景工作結束後保留相同 fragment 身分並停用計時器。只有輪詢需求改變時才要求整頁重跑，完整重跑時同步功能區選取狀態。控制項、警示、功能區、分類、診斷及圖表皆由同一 fragment 建立與更新，避免跨版面的外部 placeholder。即時頁開啟進階分析時，波形及頻譜使用相同的音訊視窗，新圖表資料的更新間隔至少一秒。進階分析開關保留在同一 Session。Streamlit 操作留在畫面執行緒，背景工作透過佇列和快照交換資料。啟動、停止控制可重複呼叫，畫面重跑沿用同一個控制器。停止由背景流程釋放音源並結束工作，畫面回報進度與異常。歷史查詢由背景工作處理，避免畫面等待資料庫。[Streamlit fragment](https://docs.streamlit.io/develop/api-reference/execution-flow/st.fragment) · [Streamlit 執行緒說明](https://docs.streamlit.io/develop/concepts/design/multithreading)
 
 ### UI 與背景工作的最小介面
 
