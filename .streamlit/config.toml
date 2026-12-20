@@ -1,0 +1,10 @@
+[runner]
+# 完整重跑與 fragment 共享版面及 Session State，避免提早建立另一個 ScriptRunner。
+fastReruns = false
+
+[theme]
+base = "dark"
+primaryColor = "#50dfc4"
+backgroundColor = "#0c1723"
+secondaryBackgroundColor = "#152536"
+textColor = "#ecf4f7"
